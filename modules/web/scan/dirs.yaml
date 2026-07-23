@@ -118,9 +118,9 @@ mode:
     u: '{0!r}'
     t: '{0!r}'
     a: '{0!r}'
-    w: '#file_{}#'
+    w: '-v "#file_{0}#:/wrd/{0}.txt"'
   join:
-    w: ','
+    w: ' '
 
 shell: bash
 script: |-
@@ -130,16 +130,16 @@ script: |-
 
   # Подготовка
   scanmarker="$(date +'%Y%m%d_%H%M%S')"
-  dirlists='#dirsearch#,#quickhits##addwordlist#'
+  dirlists='#addwordlist#'
   dirname="$(echo $url | grep -soP '((?<=^http:\/\/)|(?<=^https:\/\/))(.)(.*?)(?=([\?&#]|$|\/$))' | sed -e 's/[^A-Za-z0-9._-]/_/g').$(echo $url | cut -d ':' -f 1)"
   
   echo -e "\e[1;91mTarget:\e[0m $url"
   mkdir -p ./$dirname && echo -e "\e[1;91mLoot:\e[0m   $(realpath ./$dirname)" || exit
 
+
   # Брут директорий
   echo -e "\e[1;92mDirectory bruteforcing...\e[0m"
-  dirlists=#addwordlist#
-  dirsearch --no-color --quiet-mode --timeout=10 --retries=3 --full-url --include-status 200-208,226,400,401,403,405,500-511 --threads=$threads --user-agent=#useragent# --recursive -R #brutedepth# --wordlists=$dirlists --url=$url | tee ./$dirname/result-dirsearch-$scanmarker.txt
+  docker run --rm #addwordlist# dirsearch --no-color --quiet-mode --timeout=10 --retries=3 --full-url --include-status 200-208,226,400,401,403,405,500-511 --threads=$threads --user-agent=#useragent# --recursive -R #brutedepth# --wordlists='/wrd' --url=$url 2>/dev/null | tee ./$dirname/result-dirsearch-$scanmarker.txt
   echo
   echo "Done!"
   echo

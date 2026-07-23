@@ -51,6 +51,12 @@ file_2:
   replacer: '#js_report#'
   description: Python-скрипт постобработки результатов и генерации Markdown-отчёта
 
+file_3:
+  path: thirdparty/semgrep-rules
+  replacer: '#semgrep-rules#'
+  description: Набор правил semgrep-rules
+
+
 mode:
   format:
     url: '{0!r}'
@@ -99,7 +105,7 @@ script: |-
   while IFS= read -r jsurl; do
     fname="$(echo "$jsurl" | md5sum | cut -d' ' -f1)_$(basename "$jsurl" | sed 's/\?.*//;s/[^A-Za-z0-9._-]/_/g')"
     [[ "$fname" != *.js ]] && fname="${fname}.js"
-    curl -sk -A "$ua" "$jsurl" -o "./$dirname/raw/$fname" 2>/dev/null && ((dlcount++))
+    curl -m 180 -sk -A "$ua" "$jsurl" -o "./$dirname/raw/$fname" 2>/dev/null && ((dlcount++))
   done < "./$dirname/js_urls.txt"
   echo "$dlcount files downloaded → $(realpath ./$dirname/raw/)"
   echo
@@ -205,27 +211,11 @@ item_4:
     outfile="./$dirname/out/patterns.json"
 
     echo -e "\e[1;92mRunning semgrep...\e[0m"
-    rules_tmp=$(mktemp --suffix=.yaml)
-    echo -n "  Downloading p/javascript rules... "
-    curl -sk "https://semgrep.dev/c/p/javascript" -o "$rules_tmp" 2>/dev/null
-    if [[ -s "$rules_tmp" ]]; then
-      echo "OK"
-      docker_err=$(mktemp)
-      docker run --rm \
-        -v "$jsdir":/src \
-        -v "$rules_tmp":/rules.yaml \
-        semgrep/semgrep \
-        semgrep --config /rules.yaml --json /src 2>"$docker_err" | tee "$outfile"
-
-      if grep -qiE '^(Error|Fatal|Traceback)' "$docker_err" 2>/dev/null; then
-        echo -e "\e[1;91m[semgrep errors]\e[0m"
-        cat "$docker_err"
-      fi
-      rm -f "$docker_err"
-    else
-      echo -e "\e[1;91mFailed to download semgrep rules (semgrep.dev unreachable)\e[0m"
-    fi
-    rm -f "$rules_tmp"
+    docker run --rm \
+      -v "$jsdir":/src \
+      -v "#semgrep-rules#":/semgrep-rules \
+      semgrep/semgrep \
+      semgrep --config /semgrep-rules/javascript/ --json /src | tee "$outfile"
 
     echo
     count=$(python3 -c "import json; d=json.load(open('$outfile')); print(len(d.get('results',[])))" 2>/dev/null || echo "?")
