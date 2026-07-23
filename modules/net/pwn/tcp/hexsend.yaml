@@ -1,7 +1,5 @@
 description: |-
   Отправка серии hex-payload'ов в одном TCP-соединении.
-  Ответ ожидается только после последнего payload'а — удобно для
-  протоколов запрос/ответ и для сверки трафика в Wireshark.
 
 author: vinzekatze, claude-sonnet-4-6
 tags:
@@ -31,6 +29,13 @@ arguments:
     metavar: SEC
     regex: '\d+'
 
+  delay:
+    default: '0'
+    description: задержка между отправкой payload'ов внутри одной серии, сек (0 = без задержки)
+    replacer: '#delay#'
+    metavar: SEC
+    regex: '\d+(\.\d+)?'
+
 mode:
   readfile:
     - payloads
@@ -43,12 +48,14 @@ shell: python3
 script: |-
   import sys
   import socket
+  import time
 
   TARGET   = #target#
   HOST, PORT = TARGET.rsplit(":", 1)
   PORT     = int(PORT)
   PAYLOADS = #payloads#
   WAIT     = #wait#
+  DELAY    = #delay#
 
   def my_print(text=""):
       print(text)
@@ -79,12 +86,11 @@ script: |-
           my_print(f"{C.GREEN}[+] Соединение установлено{C.RESET}")
 
           for i, payload in enumerate(payloads):
-              is_last = i == len(payloads) - 1
               sock.sendall(payload)
               my_print(f"{C.RED}[{i + 1}]{C.RESET} REQ hex: {payload.hex()}")
               my_print(f"    REQ txt: {to_text(payload)}")
 
-              if is_last and WAIT > 0:
+              if WAIT > 0:
                   sock.settimeout(WAIT)
                   try:
                       data = sock.recv(65535)
@@ -95,6 +101,9 @@ script: |-
                           my_print(f"    {C.FAIL}RES: соединение закрыто без данных{C.RESET}")
                   except socket.timeout:
                       my_print(f"    {C.FAIL}RES: нет ответа за {WAIT}с{C.RESET}")
+
+              if DELAY > 0 and i < len(payloads) - 1:
+                  time.sleep(DELAY)
 
   except (socket.error, OSError) as e:
       my_print(f"{C.FAIL}[!] Ошибка: {e}{C.RESET}")
