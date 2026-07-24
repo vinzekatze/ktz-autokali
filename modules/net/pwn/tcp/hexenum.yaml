@@ -67,6 +67,8 @@ arguments:
     regex: '(\d+|ALL)'
 
 mode:
+  readfile:
+    - payloads
   format:
     target: '{!r}'
     payloads: '{!r}'
