@@ -1,13 +1,12 @@
 description: |-
-  Отправка серии hex-payload'ов в одном TCP-соединении. Участки payload'а в круглых скобках — точки инъекции (по аналогии с Burp Intruder): значение из --inject подставляется вместо содержимого скобок, предварительно переведённое в hex.
+  Отправка серии hex-payload'ов в одном TCP-соединении. Участки payload'а в круглых скобках — точки инъекции (по аналогии с Burp Intruder): значение из --inject подставляется вместо содержимого скобок, предварительно переведённое в hex (или используется как есть при --hex).
 
 author: vinzekatze, claude-sonnet-4-6
 tags:
   - tcp
   - raw
   - hex
-  - payload
-  - intruder
+  - repeater
 
 arguments:
   target:
@@ -37,6 +36,12 @@ arguments:
     replacer: '#fill#'
     metavar: HEX
     regex: '([0-9a-fA-F]*|NONE)'
+
+  hex:
+    default:
+      - 'False'
+      - 'True'
+    description: "значение(я) --inject уже в hex-формате и не требуют перевода из текста (проверяется на валидность)"
 
   wait:
     default: 5
@@ -85,6 +90,13 @@ script: |-
   INJECT = '' if _INJECT_RAW == 'NONE' else _INJECT_RAW
   _FILL_RAW = #fill#
   FILL = '' if _FILL_RAW == 'NONE' else _FILL_RAW
+  HEX_MODE = #hex#
+
+  if INJECT and HEX_MODE:
+      _clean = INJECT.strip()
+      if not re.fullmatch(r'[0-9a-fA-F]*', _clean) or len(_clean) % 2 != 0:
+          sys.exit(f"[!] --hex указан, но --inject не является валидным hex (чётное число 0-9a-fA-F): {INJECT!r}")
+      INJECT = _clean
 
   def my_print(text=""):
       print(text)
@@ -105,7 +117,7 @@ script: |-
   PAREN_RE = re.compile(r'\(([^()]*)\)')
 
   def build_inject_value(original_hex: str) -> str:
-      inject_hex = INJECT.encode().hex()
+      inject_hex = INJECT if HEX_MODE else INJECT.encode().hex()
       if not FILL:
           return inject_hex
       target_len = len(original_hex)
