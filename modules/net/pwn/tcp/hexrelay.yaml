@@ -1,0 +1,148 @@
+description: >-
+  TCP-relay, способный подменять hex-байты
+
+author: vinzekatze
+tags:
+  - tcp
+  - raw
+  - hex
+  - relay
+
+arguments:
+  server:
+    description: сервер в формате "host:port"
+    replacer: '#listner#'
+    metavar: 'HOST:PORT'
+    regex: >-
+      ^([a-zA-Z0-9.-]+|\d{1,3}(\.\d{1,3}){3}):([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$
+  target:
+    description: цель в формате "host:port"
+    replacer: '#target#'
+    metavar: 'HOST:PORT'
+    regex: >-
+      ^([a-zA-Z0-9.-]+|\d{1,3}(\.\d{1,3}){3}):([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$
+  forward-rules:
+    default:
+      -
+    description: >-
+      regex-строки, заменяющий исходящие hex-байты в формате "regex->замена" (например: 1122ff->2233aa). Может принимать файл со списком
+    multiple: true
+    metavar: RULE->REPLACE
+  backward-rules:
+    default:
+      -
+    description: >-
+      regex-строки, заменяющий входящие hex-байты в формате "regex->замена" (например: 1122ff->2233aa). Может принимать файл со списком
+    multiple: true
+    metavar: RULE->REPLACE
+
+mode:
+  readfile:
+    - forward-rules
+    - backward-rules
+  format:
+    server: '{!r}'
+    target: '{!r}'
+    forward-rules: '{!r}'
+    backward-rules: '{!r}'
+  join:
+    forward-rules: ', '
+    backward-rules: ', '
+
+
+shell: python3
+script: |-
+  import socket
+  import threading
+  import re
+  import sys
+
+  SERVER = #listner#
+  LISTEN_HOST, LISTEN_PORT = SERVER.rsplit(":", 1)
+  LISTEN_PORT = int(LISTEN_PORT)
+
+  TARGET = #target#
+  FORWARD_HOST, FORWARD_PORT = TARGET.rsplit(":", 1)
+  FORWARD_PORT = int(FORWARD_PORT)
+
+  FORWARD_RULES = [#forward-rules#]
+  BACKWARD_RULES = [#backward-rules#]
+
+  print_lock = threading.Lock()
+
+  def my_print(text=""):
+      print(text)
+      sys.stdout.flush()
+
+  def log(text: str):
+      with print_lock:
+          my_print(text)
+
+  def hexreplacer(data: str, rules_list: list) -> str:
+      rules = []
+      for rule_str in rules_list:
+          pattern, replacement = rule_str.split("->")
+          clean_pattern = pattern.encode('utf-8').decode('unicode_escape')
+          rules.append((clean_pattern, replacement))
+      for pattern, replacement in rules:
+          data_changed = data
+          data_changed = re.sub(pattern, replacement, data_changed, flags=re.IGNORECASE)
+      return data_changed
+
+  def data_action(data: bytes, replacelist: list) -> bytes:
+      data_changed = bytes.fromhex(hexreplacer(data.hex(), replacelist))
+      return data_changed
+
+
+  def pump(src: socket.socket, dst: socket.socket, label: str, replacelist: list):
+      try:
+          while True:
+              data = src.recv(4096)
+              if not data:
+                  break
+              log(f"[{label} IN ] {data.hex()}")
+              data_changed = data_action(data, replacelist) if replacelist else data
+              log(f"[{label} OUT] {data_changed.hex()}")
+              dst.sendall(data_changed)
+      finally:
+          # сигнализируем другой стороне, что данных больше не будет,
+          # иначе она зависнет в ожидании EOF и следующее соединение не примется
+          try:
+              dst.shutdown(socket.SHUT_WR)
+          except OSError:
+              pass
+
+
+  def handle_connection(conn: socket.socket, addr):
+      tag = f"{addr[0]}:{addr[1]}"
+      log(f"[+] [{tag}] Inbound connection")
+
+      with conn, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+          upstream.connect((FORWARD_HOST, FORWARD_PORT))
+          log(f"[+] [{tag}] Connected to {FORWARD_HOST}:{FORWARD_PORT}")
+
+          # client -> action -> upstream
+          client_to_upstream = threading.Thread(target=pump, args=(conn, upstream, f"{tag} ->", FORWARD_RULES))
+          # upstream -> client
+          upstream_to_client = threading.Thread(target=pump, args=(upstream, conn, f"{tag} <-", BACKWARD_RULES))
+
+          client_to_upstream.start()
+          upstream_to_client.start()
+          client_to_upstream.join()
+          upstream_to_client.join()
+
+      log(f"[*] [{tag}] Connection closed")
+
+
+  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+      listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      listener.bind((LISTEN_HOST, LISTEN_PORT))
+      listener.listen(5)
+      my_print(f"[*] Listen {LISTEN_HOST}:{LISTEN_PORT}, relay to {FORWARD_HOST}:{FORWARD_PORT}")
+
+      try:
+          while True:
+              conn, addr = listener.accept()
+              threading.Thread(target=handle_connection, args=(conn, addr), daemon=True).start()
+      except KeyboardInterrupt:
+          my_print("\n[*] Stoped by user")
