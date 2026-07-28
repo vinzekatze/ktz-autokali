@@ -1,0 +1,89 @@
+description: >-
+  Кодирование текста в hex и декодирование hex обратно в текст. При decode
+  печатаются только читаемые символы (аналогично Wireshark: непечатаемые
+  байты заменяются на '.').
+
+author: vinzekatze, claude-sonnet-4-6
+tags:
+  - tcp
+  - hex
+  - encode
+  - decode
+
+arguments:
+  operation:
+    default:
+      -
+      - encode
+      - decode
+    description: "encode — перевести текст в hex, decode — перевести hex обратно в текст"
+
+  string:
+    multiple: true
+    description: "строка(и) для обработки, либо путь к файлу (построчно)"
+    replacer: '#string#'
+    metavar: STRING
+
+  s:
+    default:
+      -
+    description: "(только для decode) искомое значение в виде декодированного текста — как в выводе decode, '.' означает любой непечатаемый байт (wildcard). При совпадении дополнительно печатает исходную hex-строку со всеми найденными вхождениями, подсвеченными зелёным"
+    replacer: '#s#'
+    metavar: VALUE
+
+mode:
+  readfile:
+    - string
+  loop: string
+  format:
+    operation: '{!r}'
+    string: '{!r}'
+    s: '{!r}'
+
+shell: python3
+script: |-
+  import re
+  import sys
+
+  OPERATION = #operation#
+  STRING = #string#
+  SEARCH_LIST = [#s#]
+
+  GREEN = "\033[1;92m"
+  RESET = "\033[0m"
+
+  def to_text(data: bytes) -> str:
+      return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+
+  if OPERATION == "encode":
+      print(STRING.encode().hex())
+  else:
+      try:
+          data = bytes.fromhex(STRING.strip())
+      except ValueError as e:
+          sys.exit(f"[!] Невалидный hex: {e}")
+
+      rendered = to_text(data)
+      print(rendered)
+
+      if SEARCH_LIST:
+          search = SEARCH_LIST[0]
+          # '.' в search — тот же wildcard, что и в выводе decode (любой непечатаемый байт),
+          # поэтому просто оставляем его как есть в regex, экранируя всё остальное
+          pattern = re.escape(search).replace(re.escape('.'), '.')
+          matches = list(re.finditer(pattern, rendered))
+          hex_str = data.hex()
+          print()
+          if matches:
+              print(f"[+] {GREEN}{search!r}{RESET}: {len(matches)} совпадение(й)")
+              parts = []
+              pos = 0
+              for m in matches:
+                  start, end = m.start() * 2, m.end() * 2
+                  parts.append(hex_str[pos:start])
+                  parts.append(GREEN + hex_str[start:end] + RESET)
+                  pos = end
+              parts.append(hex_str[pos:])
+              print("".join(parts))
+          else:
+              print(f"[!] {search!r} не найдено")

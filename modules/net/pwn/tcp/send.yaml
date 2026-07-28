@@ -25,17 +25,18 @@ arguments:
   inject:
     multiple: true
     default:
-      - 'NONE'
-    description: "значения для подстановки в отмеченные скобками участки payload'ов (переводятся в hex автоматически) — по одному значению на серию payload'ов/соединение. Может принимать файл со списком (по одному значению на строку). Без аргумента скобки просто снимаются, байты внутри не меняются. Значение 'NONE' зарезервировано и означает отсутствие инъекции"
+      -
+    description: "значения для подстановки в отмеченные скобками участки payload'ов (переводятся в hex автоматически) — по одному значению на серию payload'ов/соединение. Без аргумента скобки просто снимаются, байты внутри не меняются"
     replacer: '#inject#'
     metavar: TEXT
 
   fill:
-    default: 'NONE'
+    default:
+      -
     description: "hex-байт(ы) для дополнения --inject до исходной длины выделенного скобками участка; если inject длиннее — обрезается. Без --fill длина участка меняется свободно (просто подставляется значение)"
     replacer: '#fill#'
     metavar: HEX
-    regex: '([0-9a-fA-F]*|NONE)'
+    regex: '[0-9a-fA-F]*'
 
   hex:
     default:
@@ -59,7 +60,6 @@ arguments:
 
 mode:
   readfile:
-    - inject
     - payloads
   loop: inject
   format:
@@ -86,10 +86,10 @@ script: |-
   WAIT     = #wait#
   DELAY    = #delay#
 
-  _INJECT_RAW = #inject#
-  INJECT = '' if _INJECT_RAW == 'NONE' else _INJECT_RAW
-  _FILL_RAW = #fill#
-  FILL = '' if _FILL_RAW == 'NONE' else _FILL_RAW
+  INJECT_LIST = [#inject#]
+  INJECT = INJECT_LIST[0] if INJECT_LIST else ''
+  FILL_LIST = [#fill#]
+  FILL = FILL_LIST[0] if FILL_LIST else ''
   HEX_MODE = #hex#
 
   if INJECT and HEX_MODE:
@@ -107,6 +107,7 @@ script: |-
       BOLD  = "\033[1m"
       RED   = "\033[1;91m"
       GREEN = "\033[1;92m"
+      CYAN  = "\033[1;96m"
       OK    = "\033[0;92m"
       FAIL  = "\033[0;91m"
       DIM   = "\033[0;37m"
@@ -159,24 +160,29 @@ script: |-
           my_print(f"{C.GREEN}[+] Соединение установлено{C.RESET}")
 
           for i, payload in enumerate(payloads):
+              t0 = time.perf_counter()
               sock.sendall(payload)
-              my_print(f"{C.RED}[{i + 1}]{C.RESET} REQ hex: {payload.hex()}")
-              my_print(f"    REQ txt: {to_text(payload)}")
+              my_print(f"{C.RED}[{i + 1}] REQ hex:{C.RESET} {payload.hex()}")
+              my_print(f"{C.RED}    REQ txt:{C.RESET} {to_text(payload)}")
 
               if WAIT > 0:
                   sock.settimeout(WAIT)
                   try:
                       data = sock.recv(65535)
+                      elapsed_ms = int((time.perf_counter() - t0) * 1000)
                       if data:
-                          my_print(f"    {C.OK}RES hex: {data.hex()}{C.RESET}")
-                          my_print(f"    {C.OK}RES txt: {to_text(data)}{C.RESET}")
+                          my_print(f"{C.OK}    RES hex:{C.RESET} {data.hex()}")
+                          my_print(f"{C.OK}    RES txt:{C.RESET} {to_text(data)}")
+                          my_print(f"{C.CYAN}    TIME: {elapsed_ms}ms{C.RESET}")
                       else:
-                          my_print(f"    {C.FAIL}RES: соединение закрыто без данных{C.RESET}")
+                          my_print(f"    {C.FAIL}RES: соединение закрыто без данных ({elapsed_ms}ms){C.RESET}")
                   except socket.timeout:
-                      my_print(f"    {C.FAIL}RES: нет ответа за {WAIT}с{C.RESET}")
+                      elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                      my_print(f"    {C.FAIL}RES: нет ответа за {WAIT}с ({elapsed_ms}ms){C.RESET}")
 
               if DELAY > 0 and i < len(payloads) - 1:
                   time.sleep(DELAY)
+              my_print()
 
   except (socket.error, OSError) as e:
       my_print(f"{C.FAIL}[!] Ошибка: {e}{C.RESET}")
