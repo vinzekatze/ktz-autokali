@@ -1,12 +1,12 @@
 description: >-
-  Кодирование текста в hex и декодирование hex обратно в текст. При decode печатаются только читаемые символы (аналогично Wireshark: непечатаемые
-  байты заменяются на '.').
-  
-  num — перевод числа между системами счисления (dec/hex/bin/oct) с авто-детектом основания по префиксу.
+  Кодирование текста в hex и декодирование hex обратно в текст. Перевод чисел в системы счисления.
+
+  При decode печатаются только читаемые символы (аналогично Wireshark: непечатаемые байты заменяются на '.').
+  С --grep дополнительно печатается исходная hex-строка с подсветкой байтов, которые реально дали совпавший текст (byte-точная разметка даже для multi-byte кодировок вроде utf-16le).
 
 author: vinzekatze, claude-sonnet-4-6
 tags:
-  - encoding
+  - encodingну 
   - tcp
   - hex
   - encode
@@ -27,12 +27,12 @@ arguments:
     replacer: '#string#'
     metavar: STRING
 
-  s:
+  grep:
     default:
       -
-    description: "(только для decode) искомое значение в виде декодированного текста — как в выводе decode, '.' означает любой непечатаемый байт"
-    replacer: '#s#'
-    metavar: VALUE
+    description: "(только для decode) regex по декодированному тексту — подсвечивает все совпадения зелёным"
+    replacer: '#grep#'
+    metavar: REGEX
 
   encoding:
     default:
@@ -41,8 +41,7 @@ arguments:
       - koi8-r
       - utf-16le
       - latin-1
-    description: "(только для encode) кодировка для перевода текста в байты перед hex"
-    replacer: '#encoding#'
+    description: "кодировка для encode (текст -> байты) и decode (байты -> текст)"
 
 mode:
   readfile:
@@ -51,24 +50,50 @@ mode:
   format:
     operation: '{!r}'
     string: '{!r}'
-    s: '{!r}'
+    grep: '{!r}'
     encoding: '{!r}'
 
 shell: python3
 script: |-
+  import codecs
   import re
   import sys
 
   OPERATION = #operation#
   STRING = #string#
-  SEARCH_LIST = [#s#]
+  GREP_LIST = [#grep#]
   ENCODING = #encoding#
 
   GREEN = "\033[1;92m"
   RESET = "\033[0m"
 
+  # errors='replace' — намеренно: часть байт может оказаться нечитаемой
+  # даже в правильной кодировке, и это не должно ронять скрипт
   def to_text(data: bytes) -> str:
-      return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+      text = data.decode(ENCODING, errors='replace')
+      return "".join(c if c.isprintable() else "." for c in text)
+
+  # декодируем по байту через incremental decoder, чтобы для каждого
+  # полученного символа запомнить, какие именно байты его "собрали" —
+  # это единственный надёжный способ узнать байтовые границы символа
+  # при multi-byte кодировках (напр. utf-16le — 2 байта на символ)
+  def decode_with_byte_map(data: bytes, encoding: str):
+      decoder = codecs.getincrementaldecoder(encoding)(errors='replace')
+      chars, spans = [], []
+      prev_end = 0
+      for i, b in enumerate(data):
+          out = decoder.decode(bytes([b]))
+          if out:
+              for c in out:
+                  chars.append(c)
+                  spans.append((prev_end, i + 1))
+              prev_end = i + 1
+      tail = decoder.decode(b'', final=True)
+      if tail:
+          for c in tail:
+              chars.append(c)
+              spans.append((prev_end, len(data)))
+      return "".join(chars), spans
 
   if OPERATION == "num":
       try:
@@ -79,7 +104,6 @@ script: |-
       print(f"hex: {value:#x}")
       print(f"bin: {value:#b}")
       print(f"oct: {value:#o}")
-      print()
 
   elif OPERATION == "encode":
       print(STRING.encode(ENCODING).hex())
@@ -90,27 +114,39 @@ script: |-
       except ValueError as e:
           sys.exit(f"[!] Невалидный hex: {e}")
 
-      rendered = to_text(data)
-      print(rendered)
+      if GREP_LIST:
+          try:
+              pattern = re.compile(GREP_LIST[0])
+          except re.error as e:
+              sys.exit(f"[!] Невалидный regex в --grep: {e}")
 
-      if SEARCH_LIST:
-          search = SEARCH_LIST[0]
-          # '.' в search — тот же wildcard, что и в выводе decode (любой непечатаемый байт),
-          # поэтому просто оставляем его как есть в regex, экранируя всё остальное
-          pattern = re.escape(search).replace(re.escape('.'), '.')
-          matches = list(re.finditer(pattern, rendered))
-          hex_str = data.hex()
-          print()
+          text, spans = decode_with_byte_map(data, ENCODING)
+          rendered = "".join(c if c.isprintable() else "." for c in text)
+          matches = [m for m in pattern.finditer(rendered) if m.start() != m.end()]
+
           if matches:
-              print(f"[+] {GREEN}{search!r}{RESET}: {len(matches)} совпадение(й)")
-              parts = []
-              pos = 0
+              parts, pos = [], 0
               for m in matches:
-                  start, end = m.start() * 2, m.end() * 2
-                  parts.append(hex_str[pos:start])
-                  parts.append(GREEN + hex_str[start:end] + RESET)
-                  pos = end
-              parts.append(hex_str[pos:])
+                  parts.append(rendered[pos:m.start()])
+                  parts.append(GREEN + rendered[m.start():m.end()] + RESET)
+                  pos = m.end()
+              parts.append(rendered[pos:])
               print("".join(parts))
+              print(f"[+] {len(matches)} совпадение(й)")
+
+              # та же разметка, но поверх исходной hex-строки — байтовые
+              # границы совпадения берём из decode_with_byte_map выше
+              hex_str = data.hex()
+              hex_parts, hex_pos = [], 0
+              for m in matches:
+                  byte_start, byte_end = spans[m.start()][0], spans[m.end() - 1][1]
+                  hex_parts.append(hex_str[hex_pos:byte_start * 2])
+                  hex_parts.append(GREEN + hex_str[byte_start * 2:byte_end * 2] + RESET)
+                  hex_pos = byte_end * 2
+              hex_parts.append(hex_str[hex_pos:])
+              print("".join(hex_parts))
           else:
-              print(f"[!] {search!r} не найдено")
+              print(rendered)
+              print(f"[!] по паттерну {GREP_LIST[0]!r} не найдено")
+      else:
+          print(to_text(data))

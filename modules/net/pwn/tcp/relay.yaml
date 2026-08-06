@@ -1,10 +1,13 @@
 description: |-
-  TCP-relay, способный подменять hex-байты
+  TCP-relay, способный подменять hex-байты. --forward-ports дополнительно
+  поднимает прозрачные TCP+UDP пробросы других портов на тот же target-host
+  без анализа/подмены — для портов, которые нужны исследуемому приложению
+  помимо основной пары --server/--target.
 
   Пример regex-правила для замены байтов между другими:
     '(?<=1f2a).*?(?=4c4f)->ff'
 
-author: vinzekatze
+author: vinzekatze, claude-sonnet-4-6
 tags:
   - tcp
   - raw
@@ -48,6 +51,21 @@ arguments:
     replacer: '#fill#'
     metavar: HEX
     regex: '([0-9a-fA-F]{2})'
+  add-ports:
+    default:
+      -
+    description: "доп. порты для прозрачного проброса (TCP и UDP сразу) на тот же target-host, без анализа/подмены и вывода. Формат LISTEN:TARGET (например 139:139)"
+    multiple: true
+    metavar: 'LISTEN:TARGET'
+    replacer: '#forward-ports#'
+    regex: >-
+      ^([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]):([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$
+
+  v:
+    default:
+      - 'False'
+      - 'True'
+    description: "подробный вывод: hexdump (16 байт/строка) с UTF-8-декодированием вместе с однострочным hex"
 
 mode:
   readfile:
@@ -59,9 +77,11 @@ mode:
     fill: '{!r}'
     forward-rules: '{!r}'
     backward-rules: '{!r}'
+    add-ports: '{!r}'
   join:
     forward-rules: ', '
     backward-rules: ', '
+    add-ports: ', '
 
 
 shell: python3
@@ -70,9 +90,10 @@ script: |-
   import threading
   import re
   import sys
-  import difflib
 
-  FILL=[#fill#]
+  FILL_LIST = [#fill#]
+  FILL = FILL_LIST[0] if FILL_LIST else ''
+  VERBOSE = #v#
 
   SERVER = #listner#
   LISTEN_HOST, LISTEN_PORT = SERVER.rsplit(":", 1)
@@ -84,6 +105,7 @@ script: |-
 
   FORWARD_RULES = [#forward-rules#]
   BACKWARD_RULES = [#backward-rules#]
+  FORWARD_PORTS = [#forward-ports#]
 
   print_lock = threading.Lock()
 
@@ -96,28 +118,6 @@ script: |-
       FAIL  = "\033[0;91m"
       DIM   = "\033[0;37m"
 
-  def show_hex_diff(old_hex: str, new_hex: str) -> str:
-      matcher = difflib.SequenceMatcher(None, old_hex, new_hex)
-      
-      colored_old = []
-      colored_new = []
-      
-      # Проходим по всем изменениям в строке (их может быть сколько угодно)
-      for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-          if tag == 'equal':
-              colored_old.append(old_hex[i1:i2])
-              colored_new.append(new_hex[j1:j2])
-          elif tag == 'replace':
-              colored_old.append(f"{C.GREEN}{old_hex[i1:i2]}{C.RESET}")
-              colored_new.append(f"{C.RED}{new_hex[j1:j2]}{C.RESET}")
-          elif tag == 'delete':
-              colored_old.append(f"{C.GREEN}{old_hex[i1:i2]}{C.RESET}")
-          elif tag == 'insert':
-              colored_new.append(f"{C.RED}{new_hex[j1:j2]}{C.RESET}")
-
-      result = [''.join(colored_old),''.join(colored_new)]
-      return result
-
   def my_print(text=""):
       print(text)
       sys.stdout.flush()
@@ -126,35 +126,164 @@ script: |-
       with print_lock:
           my_print(text)
 
+  def log_block(lines: list):
+      # печатаем все строки одним куском под одной блокировкой — иначе при
+      # нескольких одновременных соединениях многострочный hexdump одного
+      # потока может перемешаться со строками другого прямо посередине
+      with print_lock:
+          my_print("\n".join(lines))
+
+  def hexdump_lines(data: bytes, highlight_ranges: list, color: str) -> list:
+      """hexdump в стиле net/pwn/tcp/hexmap: 16 байт в строке, hex слева,
+      декодированный текст справа. Байты, чей offset попадает в один из
+      highlight_ranges, красятся цветом color в обеих колонках сразу."""
+      def is_highlighted(offset):
+          return any(start <= offset < end for start, end in highlight_ranges)
+
+      lines = []
+      for row in range(0, len(data), 16):
+          chunk = data[row:row + 16]
+          hex_cells, text_cells = [], []
+          for col, byte in enumerate(chunk):
+              offset = row + col
+              char = chr(byte) if 32 <= byte < 127 else "."
+              if is_highlighted(offset):
+                  hex_cells.append(f"{color}{byte:02x}{C.RESET}")
+                  text_cells.append(f"{color}{char}{C.RESET}")
+              else:
+                  hex_cells.append(f"{byte:02x}")
+                  text_cells.append(char)
+          hex_column = " ".join(hex_cells)
+          missing_bytes = 16 - len(chunk)
+          if missing_bytes:
+              hex_column += "   " * missing_bytes
+          lines.append(f"  {row:04x}  {hex_column}  {''.join(text_cells)}")
+      return lines
+
+  def colorize_hex_line(hex_str: str, byte_ranges: list, color: str) -> str:
+      """То же самое, что раскраска в hexdump_lines, но для однострочного
+      (не -v) вывода — красит заданные байтовые диапазоны прямо в hex-строке."""
+      if not byte_ranges:
+          return hex_str
+      parts, pos = [], 0
+      for start, end in sorted(byte_ranges):
+          parts.append(hex_str[pos:start * 2])
+          parts.append(f"{color}{hex_str[start * 2:end * 2]}{C.RESET}")
+          pos = end * 2
+      parts.append(hex_str[pos:])
+      return "".join(parts)
+
   def adjust_length(match: str, replacement: str, pad_byte: str):
       orig_len = len(match.group(0))
-      
+
       if len(replacement) >= orig_len:
           return replacement[:orig_len]
       else:
           needed_bytes = (orig_len - len(replacement)) // 2
           return replacement + (pad_byte * needed_bytes)
 
-  def hexreplacer(data: str, rules_list: list) -> tuple[str, int]:
-      rules = []
+  def ranges_from_flags(flags: list) -> list:
+      """Схлопывает список True/False в список (start, end) диапазонов
+      подряд идущих True — вспомогательное для hexreplacer ниже."""
+      ranges = []
+      start = None
+      for i, flag in enumerate(flags):
+          if flag and start is None:
+              start = i
+          elif not flag and start is not None:
+              ranges.append((start, i))
+              start = None
+      if start is not None:
+          ranges.append((start, len(flags)))
+      return ranges
+
+  def hexreplacer(hex_str: str, rules_list: list):
+      """Применяет все правила подряд (каждое следующее — уже к результату
+      предыдущего, как и раньше). Дополнительно возвращает ТОЧНЫЕ байтовые
+      диапазоны изменений — old_ranges (в исходном hex_str) и new_ranges
+      (в итоговой строке).
+
+      Точные — потому что берём их прямо из regex-совпадений в момент
+      замены, а не угадываем постфактум сравнением old/new целиком (так
+      делал старый show_hex_diff через difflib — и путался, если один и
+      тот же паттерн встречается в пакете НЕСКОЛЬКО раз: алгоритм диффа
+      не обязан сопоставить N-е вхождение "до" с N-м вхождением "после").
+
+      Как это работает: origin[i] хранит, какой позиции в САМОМ ПЕРВОМ
+      hex_str соответствует символ current[i] — None, если символ появился
+      из замены. Позиции, накрытые совпадением, помечаем как "изменённые"
+      в touched_original ПО ИХ origin (то есть в координатах оригинала),
+      поэтому цепочка из нескольких правил учитывается корректно."""
+      current = hex_str
+      origin = list(range(len(hex_str)))
+      touched_original = [False] * len(hex_str)
       replaces = 0
+
       for rule_str in rules_list:
           pattern, replacement = rule_str.split("->")
-          clean_pattern = pattern.encode('utf-8').decode('unicode_escape')
-          rules.append((clean_pattern, replacement))
-      for pattern, replacement in rules:
-          data_changed = data
-          if FILL:
-              data_changed, count = re.subn(pattern, lambda m: adjust_length(m, replacement, FILL), data_changed, flags=re.IGNORECASE)
-          else:  
-              data_changed, count = re.subn(pattern, replacement, data_changed, flags=re.IGNORECASE)
-          replaces += count
-      return data_changed, replaces
+          pattern = pattern.encode('utf-8').decode('unicode_escape')
+          regex = re.compile(pattern, re.IGNORECASE)
 
-  def data_action(data: bytes, replacelist: list) -> tuple[bytes, int]:
-      data_changed, replaces = hexreplacer(data.hex(), replacelist)
-      return bytes.fromhex(data_changed), replaces
+          out_chars, out_origin = [], []
+          pos = 0
+          for m in regex.finditer(current):
+              out_chars.append(current[pos:m.start()])
+              out_origin.extend(origin[pos:m.start()])
 
+              for orig_idx in origin[m.start():m.end()]:
+                  if orig_idx is not None:
+                      touched_original[orig_idx] = True
+
+              value = adjust_length(m, replacement, FILL) if FILL else replacement
+              out_chars.append(value)
+              out_origin.extend([None] * len(value))
+
+              pos = m.end()
+              replaces += 1
+          out_chars.append(current[pos:])
+          out_origin.extend(origin[pos:])
+
+          current = "".join(out_chars)
+          origin = out_origin
+
+      new_touched = [pos is None for pos in origin]
+      old_ranges = ranges_from_flags(touched_original)
+      new_ranges = ranges_from_flags(new_touched)
+      return current, old_ranges, new_ranges, replaces
+
+  def data_action(data: bytes, replacelist: list):
+      hex_changed, old_hexchar_ranges, new_hexchar_ranges, replaces = hexreplacer(data.hex(), replacelist)
+      # hexreplacer работает в hex-символах (2 символа = 1 байт) — hexdump
+      # и однострочный вывод оперируют байтами, переводим диапазоны разок здесь
+      to_bytes = lambda ranges: [(s // 2, e // 2) for s, e in ranges]
+      return bytes.fromhex(hex_changed), to_bytes(old_hexchar_ranges), to_bytes(new_hexchar_ranges), replaces
+
+  def print_traffic(label: str, original: bytes, modified: bytes, old_ranges: list, new_ranges: list):
+      """Однострочный hex печатается ВСЕГДА — это основной "аналитический"
+      вывод (аналог Wireshark hex-строки), удобный для копирования и разбора
+      другими модулями. -v ничего не убирает, а лишь добавляет следом
+      читаемый hexdump — поэтому лейбл над самим дампом при -v не дублируем,
+      он уже показан в однострочном hex чуть выше."""
+      changed = bool(old_ranges or new_ranges)
+      tag = f"{C.BOLD}{label}{C.RESET}"
+
+      lines = []
+      if changed:
+          # IN целиком (строка + при -v её dump), затем OUT целиком — а не все
+          # компактные строки скопом, потом все dump'ы: иначе при -v теряется
+          # привязка, какой dump относится к IN, а какой к OUT
+          lines.append(f"{C.RED}[!]{C.RESET} {C.GREEN}[IN]{C.RESET}  [{tag}] {colorize_hex_line(original.hex(), old_ranges, C.GREEN)}")
+          if VERBOSE:
+              lines += hexdump_lines(original, old_ranges, C.GREEN)
+          lines.append(f"{C.RED}[!]{C.RESET} {C.RED}[OUT]{C.RESET} [{tag}] {colorize_hex_line(modified.hex(), new_ranges, C.RED)}")
+          if VERBOSE:
+              lines += hexdump_lines(modified, new_ranges, C.RED)
+      else:
+          lines.append(f"[{tag}] {original.hex()}")
+          if VERBOSE:
+              lines += hexdump_lines(original, [], C.RED)
+
+      log_block(lines)
 
   def pump(src: socket.socket, dst: socket.socket, label: str, replacelist: list):
       try:
@@ -162,24 +291,21 @@ script: |-
               try:
                   data = src.recv(4096)
               except (ConnectionResetError, OSError) as e:
-                  log(f"[IN ] [{label}] connection was broken: {e}")
+                  log(f"[IN]  [{C.BOLD}{label}{C.RESET}] connection was broken: {e}")
                   break
               if not data:
                   break
+
               if replacelist:
-                  data_changed, replaces = data_action(data, replacelist)
-                  if replaces > 0:
-                      log(f"{C.RED}[!]{C.RESET} {C.GREEN}[IN ]{C.RESET} [{label}] {show_hex_diff(data.hex(), data_changed.hex())[0]}")
-                      log(f"{C.RED}[!]{C.RESET} {C.RED}[OUT]{C.RESET} [{label}] {show_hex_diff(data.hex(), data_changed.hex())[1]}")
-                  else:
-                      log(f"[{label}] {data.hex()}")
+                  data_changed, old_ranges, new_ranges, replaces = data_action(data, replacelist)
               else:
-                  data_changed = data
-                  log(f"[{label}] {data.hex()}")
+                  data_changed, old_ranges, new_ranges = data, [], []
+              print_traffic(label, data, data_changed, old_ranges, new_ranges)
+
               try:
                   dst.sendall(data_changed)
               except (ConnectionResetError, BrokenPipeError, OSError) as e:
-                  log(f"[OUT] [{label}] connection was broken: {e}")
+                  log(f"[OUT] [{C.BOLD}{label}{C.RESET}] connection was broken: {e}")
                   break
       finally:
           # сигнализируем другой стороне, что данных больше не будет,
@@ -193,11 +319,11 @@ script: |-
   def handle_connection(conn: socket.socket, addr):
       tag = f"{addr[0]}:{addr[1]}"
       tag2 = f"{FORWARD_HOST}:{FORWARD_PORT}"
-      log(f"[+] [{tag}] Inbound connection")
+      log(f"[+] [{C.BOLD}{tag}{C.RESET}] Inbound connection")
 
       with conn, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
           upstream.connect((FORWARD_HOST, FORWARD_PORT))
-          log(f"[+] [{tag}] Connected to {FORWARD_HOST}:{FORWARD_PORT}")
+          log(f"[+] [{C.BOLD}{tag}{C.RESET}] Connected to {FORWARD_HOST}:{FORWARD_PORT}")
 
           # client -> action -> upstream
           client_to_upstream = threading.Thread(target=pump, args=(conn, upstream, f"{tag} -> {tag2}", FORWARD_RULES))
@@ -209,8 +335,103 @@ script: |-
           client_to_upstream.join()
           upstream_to_client.join()
 
-      log(f"[*] [{tag}] Connection closed")
+      log(f"[*] [{C.BOLD}{tag}{C.RESET}] Connection closed")
 
+
+  def raw_pump(src: socket.socket, dst: socket.socket):
+      """Как pump(), но без анализа/подмены/вывода — тупой побайтовый проброс
+      для --forward-ports: этим доп. портам не нужен ни hex-разбор, ни лог,
+      приложению просто нужно, чтобы порт был кому-то проброшен."""
+      try:
+          while True:
+              data = src.recv(4096)
+              if not data:
+                  break
+              dst.sendall(data)
+      except OSError:
+          pass
+      finally:
+          try:
+              dst.shutdown(socket.SHUT_WR)
+          except OSError:
+              pass
+
+  def tcp_passthrough_connection(conn: socket.socket, target_host: str, target_port: int):
+      try:
+          with conn, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+              upstream.connect((target_host, target_port))
+              t1 = threading.Thread(target=raw_pump, args=(conn, upstream))
+              t2 = threading.Thread(target=raw_pump, args=(upstream, conn))
+              t1.start()
+              t2.start()
+              t1.join()
+              t2.join()
+      except OSError as e:
+          log(f"[!] [passthrough TCP :{target_port}] {e}")
+
+  def tcp_passthrough_listener(listen_host: str, listen_port: int, target_host: str, target_port: int):
+      try:
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+              listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              listener.bind((listen_host, listen_port))
+              listener.listen(5)
+              log(f"[*] [passthrough TCP] {listen_host}:{listen_port} -> {target_host}:{target_port}")
+              while True:
+                  conn, addr = listener.accept()
+                  threading.Thread(target=tcp_passthrough_connection, args=(conn, target_host, target_port), daemon=True).start()
+      except OSError as e:
+          log(f"[!] [passthrough TCP :{listen_port}] не удалось запустить: {e}")
+
+  def udp_passthrough_listener(listen_host: str, listen_port: int, target_host: str, target_port: int):
+      """UDP без соединений: держим по одному "upstream"-сокету на каждого
+      клиента (кто первым прислал пакет на listen_port), чтобы знать, кому
+      возвращать ответы от target — и отдельный поток на клиента, который
+      читает эти ответы и шлёт их обратно через тот же listener."""
+      try:
+          listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          listener.bind((listen_host, listen_port))
+      except OSError as e:
+          log(f"[!] [passthrough UDP :{listen_port}] не удалось запустить: {e}")
+          return
+
+      log(f"[*] [passthrough UDP] {listen_host}:{listen_port} -> {target_host}:{target_port}")
+      clients = {}
+      clients_lock = threading.Lock()
+
+      def relay_back(client_addr, upstream: socket.socket):
+          try:
+              while True:
+                  data = upstream.recv(65535)
+                  if not data:
+                      break
+                  listener.sendto(data, client_addr)
+          except OSError:
+              pass
+          finally:
+              with clients_lock:
+                  clients.pop(client_addr, None)
+              upstream.close()
+
+      while True:
+          try:
+              data, client_addr = listener.recvfrom(65535)
+          except OSError:
+              break
+          with clients_lock:
+              upstream = clients.get(client_addr)
+              if upstream is None:
+                  upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                  upstream.connect((target_host, target_port))
+                  clients[client_addr] = upstream
+                  threading.Thread(target=relay_back, args=(client_addr, upstream), daemon=True).start()
+          upstream.send(data)
+
+
+  for port_pair in FORWARD_PORTS:
+      fwd_listen_port, fwd_target_port = (int(p) for p in port_pair.split(":"))
+      threading.Thread(target=tcp_passthrough_listener, args=(LISTEN_HOST, fwd_listen_port, FORWARD_HOST, fwd_target_port), daemon=True).start()
+      threading.Thread(target=udp_passthrough_listener, args=(LISTEN_HOST, fwd_listen_port, FORWARD_HOST, fwd_target_port), daemon=True).start()
 
   with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
       listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
