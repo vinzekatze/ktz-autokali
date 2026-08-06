@@ -1,8 +1,5 @@
 description: |-
-  TCP-relay, способный подменять hex-байты. --forward-ports дополнительно
-  поднимает прозрачные TCP+UDP пробросы других портов на тот же target-host
-  без анализа/подмены — для портов, которые нужны исследуемому приложению
-  помимо основной пары --server/--target.
+  TCP-relay, способный подменять hex-байты.
 
   Пример regex-правила для замены байтов между другими:
     '(?<=1f2a).*?(?=4c4f)->ff'
@@ -54,7 +51,7 @@ arguments:
   add-ports:
     default:
       -
-    description: "доп. порты для прозрачного проброса (TCP и UDP сразу) на тот же target-host, без анализа/подмены и вывода. Формат LISTEN:TARGET (например 139:139)"
+    description: "доп. порты для прозрачного проброса (TCP и UDP сразу) на тот же target-host, без анализа/подмены и вывода. Формат LISTEN:TARGET (например 80:80)"
     multiple: true
     metavar: 'LISTEN:TARGET'
     replacer: '#forward-ports#'
