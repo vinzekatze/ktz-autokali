@@ -1,0 +1,111 @@
+description: |-
+  Восстановление многобайтового repeating-key XOR по известному фрагменту plaintext (crib) — known-plaintext attack / crib-dragging.
+  Никакого перебора 256^N комбинаций: crib протаскивается по всем позициям ciphertext'а, самосогласованные позиции сразу дают готовый ключ.
+
+author: vinzekatze, claude-sonnet-4-6
+tags:
+  - encoding
+  - tcp
+  - xor
+  - crib
+  - known-plaintext
+
+arguments:
+  hex:
+    multiple: true
+    description: "шифротекст (hex). Может принимать файл (построчно)"
+    replacer: '#hex#'
+    metavar: HEX
+    regex: '([0-9a-fA-F]{2})+'
+
+  plain:
+    description: "известный фрагмент plaintext (crib). Ограничивает максимальную восстановимую длину ключа (len(plain) // 2)"
+    replacer: '#plain#'
+    metavar: TEXT
+    regex: '.{2,}'
+
+  encoding:
+    default:
+      - utf-8
+      - cp1251
+      - koi8-r
+      - utf-16le
+      - latin-1
+    description: "кодировка для plain и для рендера декодированного текста в выводе"
+
+mode:
+  readfile:
+    - hex
+  loop: hex
+  format:
+    hex: '{!r}'
+    plain: '{!r}'
+    encoding: '{!r}'
+
+shell: python3
+script: |-
+  import sys
+
+  HEX_STR = #hex#
+  PLAIN = #plain#
+  ENCODING = #encoding#
+
+  ciphertext = bytes.fromhex(HEX_STR)
+  crib = PLAIN.encode(ENCODING)
+
+  if len(crib) > len(ciphertext):
+      sys.exit("[!] crib длиннее самого ciphertext'а")
+
+  def xor_bytes(data: bytes, key: bytes) -> bytes:
+      return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+  def render(data: bytes) -> str:
+      text = data.decode(ENCODING, errors='replace')
+      return "".join(c if c.isprintable() else "." for c in text)
+
+  def is_harmonic(key_bytes: bytes) -> bool:
+      # ключ, который сам является повтором более короткого периода
+      # (напр. 'deadbeefdeadbeef' — это просто 'deadbeef' дважды) —
+      # не несёт новой информации, короткий вариант найдётся отдельно
+      L = len(key_bytes)
+      for d in range(1, L):
+          if L % d == 0 and key_bytes == key_bytes[:d] * (L // d):
+              return True
+      return False
+
+  # crib-dragging: протаскиваем известный plaintext по всем позициям
+  # ciphertext'а; самосогласованная позиция (все повторные вхождения одной
+  # и той же фазы ключа дают один и тот же байт) сразу даёт готовый ключ —
+  # без перебора комбинаций. Без избыточности (len(crib) не хотя бы вдвое
+  # больше keylen) самосогласованность ничего не проверяет — каждый байт
+  # crib попадает в свою уникальную фазу, и "подходит" любая позиция
+  max_keylen = len(crib) // 2
+
+  found_keys = set()
+  candidates = []
+
+  for keylen in range(1, max_keylen + 1):
+      for pos in range(0, len(ciphertext) - len(crib) + 1):
+          key = [None] * keylen
+          consistent = True
+          for i in range(len(crib)):
+              phase = (pos + i) % keylen
+              derived = ciphertext[pos + i] ^ crib[i]
+              if key[phase] is None:
+                  key[phase] = derived
+              elif key[phase] != derived:
+                  consistent = False
+                  break
+          if not consistent:
+              continue
+          key_bytes = bytes(key)
+          if key_bytes in found_keys or is_harmonic(key_bytes):
+              continue
+          found_keys.add(key_bytes)
+          candidates.append((keylen, pos, key_bytes, xor_bytes(ciphertext, key_bytes)))
+
+  if not candidates:
+      sys.exit("[!] Ни один ключ не восстановлен — crib не встречается самосогласованно ни для одной длины ключа")
+
+  for keylen, pos, key_bytes, decoded in candidates:
+      print(f"keylen={keylen:<3} pos={pos:<4} key={key_bytes.hex():<{2 * max_keylen}}  {render(decoded)}")

@@ -1,0 +1,286 @@
+description: |-
+  Эвристический анализатор структуры hex-payload'ов: length-поля, ASCII-строки, похожие на Windows FILETIME timestamp'ы и энтропия по окнам — на одном payload'е. 
+  
+  С 2+ payload'ами дополнительно считается byte-position diff (CONST/VARY между сэмплами одного протокола). Все находки подсвечиваются прямо на hexdump'е.
+  
+  Внимание!!! Не парсер — эвристики для ручного реверса неизвестных/недокументированных TCP-протоколов.
+
+author: vinzekatze, claude-sonnet-4-6
+tags:
+  - tcp
+  - recon
+  - structure
+  - entropy
+
+arguments:
+  payloads:
+    multiple: true
+    description: "hex-payload'ы для анализа (1 — только эвристики по одному сэмплу, 2+ — плюс diff CONST/VARY). Может принимать файл (по payload'у на строку)"
+    replacer: '#payloads#'
+    metavar: HEX
+
+mode:
+  readfile:
+    - payloads
+  format:
+    payloads: '{!r}'
+  join:
+    payloads: ', '
+  pformat:
+    payloads: '[ {} ]'
+
+shell: python3
+script: |-
+  import math
+  import sys
+  from datetime import datetime, timedelta, timezone
+
+  PAYLOADS = #payloads#
+
+  RESET   = "\033[0m"
+  C_TS    = "\033[1;95m"
+  C_LEN   = "\033[1;93m"
+  C_STR   = "\033[1;92m"
+  C_VARY  = "\033[1;91m"
+  C_CONST = "\033[0;36m"
+
+  def entropy(data: bytes) -> float:
+      if not data:
+          return 0.0
+      freq = [0] * 256
+      for b in data:
+          freq[b] += 1
+      ent = 0.0
+      for f in freq:
+          if f:
+              p = f / len(data)
+              ent -= p * math.log2(p)
+      return ent
+
+  # "вся длина пакета" — самый специфичный сигнал (одно точное число),
+  # "остаток ПОСЛЕ/ОТ" — куда более случайное совпадение (много способов
+  # получить это число из произвольного offset'а), поэтому первое всегда
+  # приоритетнее при выборе, какое поле подсвечивать
+  KIND_RANK = {"вся длина пакета": 0, "остаток ПОСЛЕ поля": 1, "остаток ОТ offset'а": 1}
+
+  def length_match_kind(data: bytes, offset: int, width: int, endian: str):
+      n = len(data)
+      if offset + width > n:
+          return None
+      value = int.from_bytes(data[offset:offset + width], endian)
+      if value <= 0:
+          return None
+      if value == n:
+          return "вся длина пакета"
+      if value == n - offset - width:
+          return "остаток ПОСЛЕ поля"
+      if value == n - offset:
+          return "остаток ОТ offset'а"
+      return None
+
+  def find_length_fields(data: bytes):
+      # width=1 намеренно не сканируем — почти всегда шум (256 значений на выбор)
+      candidates = []
+      n = len(data)
+      for width in (2, 4):
+          for endian in ("little", "big"):
+              for offset in range(0, n - width + 1):
+                  kind = length_match_kind(data, offset, width, endian)
+                  if kind:
+                      value = int.from_bytes(data[offset:offset + width], endian)
+                      candidates.append((offset, width, endian, value, kind))
+      return candidates
+
+  def find_ascii_runs(data: bytes, min_len: int = 4):
+      runs = []
+      start = None
+      for i, b in enumerate(data):
+          printable = 32 <= b < 127
+          if printable and start is None:
+              start = i
+          elif not printable and start is not None:
+              if i - start >= min_len:
+                  runs.append((start, i - start, data[start:i]))
+              start = None
+      if start is not None and len(data) - start >= min_len:
+          runs.append((start, len(data) - start, data[start:]))
+      return runs
+
+  def find_timestamps(data: bytes):
+      # только FILETIME (8 байт): unix32 на практике даёт слишком много
+      # ложных срабатываний (30-летнее окно ~22% всего 32-битного
+      # пространства), FILETIME при той же ширине окна — на порядки реже
+      results = []
+      n = len(data)
+      lo = datetime(2005, 1, 1, tzinfo=timezone.utc)
+      hi = datetime(2035, 1, 1, tzinfo=timezone.utc)
+      epoch_1601 = datetime(1601, 1, 1, tzinfo=timezone.utc)
+      width = 8
+      for endian in ("little", "big"):
+          for offset in range(0, n - width + 1):
+              value = int.from_bytes(data[offset:offset + width], endian)
+              if value == 0:
+                  continue
+              try:
+                  dt = epoch_1601 + timedelta(microseconds=value / 10)
+              except (ValueError, OverflowError, OSError):
+                  continue
+              if lo <= dt <= hi:
+                  results.append((offset, width, endian, dt))
+      return results
+
+  def render_char(b: int) -> str:
+      return chr(b) if 32 <= b < 127 else "."
+
+  def rank_candidate(c):
+      offset, width, endian, value, kind = c
+      # реальное поле часто соседствует с константными нулевыми байтами
+      # (padding/reserved) — более широкое "совпадение", включающее в себя
+      # эти нули, тоже пройдёт кросс-валидацию, но это не новый сигнал,
+      # а просто захват соседних нулей. Предпочитаем самое узкое поле
+      # (наиболее точное утверждение), при равенстве — little-endian
+      # (чаще встречается на практике) и меньший offset
+      return (KIND_RANK.get(kind, 2), width, 0 if endian == "little" else 1, offset)
+
+  def best_length_field(data: bytes, all_samples=None):
+      candidates = find_length_fields(data)
+      if not candidates:
+          return None, False
+
+      # при 2+ сэмплах — кросс-валидация: реальное поле длины работает
+      # на ОДНОЙ И ТОЙ ЖЕ позиции во всех сэмплах сразу (это фиксированная
+      # структура протокола), случайное совпадение так не повторяется.
+      # Эмпирическая проверка вместо гадания по одной эвристике
+      if all_samples and len(all_samples) >= 2:
+          cross_validated = [
+              c for c in candidates
+              if all(length_match_kind(s, c[0], c[1], c[2]) for s in all_samples)
+          ]
+          if cross_validated:
+              return sorted(cross_validated, key=rank_candidate)[0], True
+
+      return sorted(candidates, key=rank_candidate)[0], False
+
+  def multi_sample_regions(samples):
+      min_len = min(len(s) for s in samples)
+      regions = []
+      cur_kind, cur_start = None, 0
+      for i in range(min_len):
+          kind = "CONST" if len({s[i] for s in samples}) == 1 else "VARY"
+          if kind != cur_kind:
+              if cur_kind is not None:
+                  regions.append((cur_start, i, cur_kind))
+              cur_kind, cur_start = kind, i
+      regions.append((cur_start, min_len, cur_kind))
+      return regions
+
+  def collect_regions(data: bytes, const_vary, chosen_lf):
+      regions = []
+      for offset, width, endian, dt in find_timestamps(data):
+          regions.append((offset, offset + width, "TS"))
+      if chosen_lf:
+          offset, width, endian, value, kind = chosen_lf
+          regions.append((offset, offset + width, "LEN"))
+      for offset, length, content in find_ascii_runs(data):
+          regions.append((offset, offset + length, "STR"))
+      if const_vary:
+          regions.extend(const_vary)
+      return regions
+
+  PRIORITY = ["TS", "LEN", "STR", "VARY", "CONST"]
+  COLOR = {"TS": C_TS, "LEN": C_LEN, "STR": C_STR, "VARY": C_VARY, "CONST": C_CONST}
+
+  def category_at(i: int, regions):
+      for cat in PRIORITY:
+          for start, end, c in regions:
+              if c == cat and start <= i < end:
+                  return cat
+      return None
+
+  def colored_hexdump(data: bytes, regions):
+      for row in range(0, len(data), 16):
+          chunk = data[row:row + 16]
+          hex_cells, ascii_cells = [], []
+          for j, b in enumerate(chunk):
+              cat = category_at(row + j, regions)
+              color = COLOR.get(cat, "")
+              hx, ch = f"{b:02x}", render_char(b)
+              if color:
+                  hex_cells.append(f"{color}{hx}{RESET}")
+                  ascii_cells.append(f"{color}{ch}{RESET}")
+              else:
+                  hex_cells.append(hx)
+                  ascii_cells.append(ch)
+          hex_str = " ".join(hex_cells)
+          pad = 16 - len(chunk)
+          if pad:
+              hex_str += "   " * pad
+          print(f"  {row:04x}  {hex_str}  {''.join(ascii_cells)}")
+
+  def print_legend():
+      print(f"  {C_TS}##{RESET} timestamp   {C_LEN}##{RESET} length-field   "
+            f"{C_STR}##{RESET} ASCII-строка   {C_VARY}##{RESET} varies между сэмплами   "
+            f"{C_CONST}##{RESET} constant между сэмплами")
+
+  def analyze_one(data: bytes, index: int, const_vary, all_samples):
+      print(f"\n{'=' * 70}")
+      print(f"=== Payload #{index + 1} ({len(data)} байт) ===")
+      print(f"{'=' * 70}")
+
+      chosen_lf, cross_validated = best_length_field(data, all_samples)
+      colored_hexdump(data, collect_regions(data, const_vary, chosen_lf))
+      print_legend()
+
+      lf = find_length_fields(data)
+      print("\n[Length-field кандидаты] (жёлтым подсвечен отмеченный →)")
+      if lf:
+          for c in lf[:10]:
+              offset, width, endian, value, kind = c
+              marker = "-> " if c == chosen_lf else "   "
+              tag = " [подтверждено на всех сэмплах]" if c == chosen_lf and cross_validated else ""
+              print(f"  {marker}offset=0x{offset:03x} width={width} {endian:<6} value={value:<6} {kind}{tag}")
+      else:
+          print("  не найдено")
+
+      print("\n[ASCII-строки]")
+      runs = find_ascii_runs(data)
+      if runs:
+          for offset, length, content in runs:
+              print(f"  offset=0x{offset:03x} len={length:<4} {content!r}")
+      else:
+          print("  не найдено")
+
+      print("\n[Похоже на timestamp (FILETIME)]")
+      ts = find_timestamps(data)
+      if ts:
+          for offset, width, endian, dt in ts:
+              print(f"  offset=0x{offset:03x} {endian:<6} -> {dt.isoformat()}")
+      else:
+          print("  не найдено")
+
+      print("\n[Энтропия по 8-байтовым окнам, 0..8]")
+      for row in range(0, len(data), 8):
+          chunk = data[row:row + 8]
+          e = entropy(chunk)
+          bar = "#" * round(e / 8 * 30)
+          print(f"  0x{row:03x}  {e:4.2f}  {bar}")
+
+  try:
+      samples = [bytes.fromhex(p.strip()) for p in PAYLOADS if p.strip()]
+  except ValueError as e:
+      sys.exit(f"[!] Невалидный hex: {e}")
+
+  if not samples:
+      sys.exit("[!] Нужен хотя бы один hex-payload")
+
+  const_vary = None
+  if len(samples) >= 2:
+      lengths = [len(s) for s in samples]
+      print(f"{len(samples)} сэмплов, длины: {lengths}")
+      const_vary = multi_sample_regions(samples)
+      min_len = min(lengths)
+      const_bytes = sum(e - s for s, e, k in const_vary if k == "CONST")
+      print(f"CONST между сэмплами: {const_bytes}/{min_len} байт ({const_bytes / min_len * 100:.0f}%)")
+
+  for idx, s in enumerate(samples):
+      analyze_one(s, idx, const_vary, samples if len(samples) >= 2 else None)

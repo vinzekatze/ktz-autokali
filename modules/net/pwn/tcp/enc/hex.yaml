@@ -1,10 +1,12 @@
 description: >-
-  Кодирование текста в hex и декодирование hex обратно в текст. При decode
-  печатаются только читаемые символы (аналогично Wireshark: непечатаемые
+  Кодирование текста в hex и декодирование hex обратно в текст. При decode печатаются только читаемые символы (аналогично Wireshark: непечатаемые
   байты заменяются на '.').
+  
+  num — перевод числа между системами счисления (dec/hex/bin/oct) с авто-детектом основания по префиксу.
 
 author: vinzekatze, claude-sonnet-4-6
 tags:
+  - encoding
   - tcp
   - hex
   - encode
@@ -16,7 +18,8 @@ arguments:
       -
       - encode
       - decode
-    description: "encode — перевести текст в hex, decode — перевести hex обратно в текст"
+      - num
+    description: "encode — текст в hex, decode — hex обратно в текст, num — STRING как число (dec/hex/bin/oct), префиксы 0x/0b/0o — авто-детект основания, без префикса — десятичное"
 
   string:
     multiple: true
@@ -27,9 +30,19 @@ arguments:
   s:
     default:
       -
-    description: "(только для decode) искомое значение в виде декодированного текста — как в выводе decode, '.' означает любой непечатаемый байт (wildcard). При совпадении дополнительно печатает исходную hex-строку со всеми найденными вхождениями, подсвеченными зелёным"
+    description: "(только для decode) искомое значение в виде декодированного текста — как в выводе decode, '.' означает любой непечатаемый байт"
     replacer: '#s#'
     metavar: VALUE
+
+  encoding:
+    default:
+      - utf-8
+      - cp1251
+      - koi8-r
+      - utf-16le
+      - latin-1
+    description: "(только для encode) кодировка для перевода текста в байты перед hex"
+    replacer: '#encoding#'
 
 mode:
   readfile:
@@ -39,6 +52,7 @@ mode:
     operation: '{!r}'
     string: '{!r}'
     s: '{!r}'
+    encoding: '{!r}'
 
 shell: python3
 script: |-
@@ -48,6 +62,7 @@ script: |-
   OPERATION = #operation#
   STRING = #string#
   SEARCH_LIST = [#s#]
+  ENCODING = #encoding#
 
   GREEN = "\033[1;92m"
   RESET = "\033[0m"
@@ -55,8 +70,20 @@ script: |-
   def to_text(data: bytes) -> str:
       return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
 
-  if OPERATION == "encode":
-      print(STRING.encode().hex())
+  if OPERATION == "num":
+      try:
+          value = int(STRING.strip(), 0)
+      except ValueError:
+          sys.exit(f"[!] Не удалось разобрать число: {STRING!r} (dec / 0x.. / 0b.. / 0o..)")
+      print(f"dec: {value}")
+      print(f"hex: {value:#x}")
+      print(f"bin: {value:#b}")
+      print(f"oct: {value:#o}")
+      print()
+
+  elif OPERATION == "encode":
+      print(STRING.encode(ENCODING).hex())
+
   else:
       try:
           data = bytes.fromhex(STRING.strip())

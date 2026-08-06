@@ -1,9 +1,7 @@
 description: |-
   Многопоточный перебор значений инъекции по серии hex-payload'ов в TCP.
-  Формат вывода: [N]{время_мс}(hex-ответ) — удобно грепать постфактум и по
-  содержимому, и по времени отклика (для детекта временных аномалий).
-  Обрывы соединения (RST/REFUSED/TIMEOUT/BROKENPIPE) тоже попадают в вывод
-  как текстовые маркеры и участвуют в grep-фильтрации наравне с ответами.
+  
+  Формат вывода: [N]{время_мс}(hex-ответ). Обрывы соединения (RST/REFUSED/TIMEOUT/BROKENPIPE) тоже попадают в вывод как текстовые маркеры и участвуют в grep-фильтрации наравне с ответами.
 
 author: vinzekatze, claude-sonnet-4-6
 tags:
@@ -43,7 +41,16 @@ arguments:
     default:
       - 'False'
       - 'True'
-    description: "значения в файле --inject уже в hex-формате и не требуют перевода из текста (каждая строка проверяется на валидность)"
+    description: "значения в файле --inject уже в hex-формате и не требуют перевода из текста"
+
+  encoding:
+    default:
+      - utf-8
+      - cp1251
+      - koi8-r
+      - utf-16le
+      - latin-1
+    description: "текстовая кодировка для значений --inject (без --hex)"
 
   wait:
     default: 5
@@ -78,14 +85,14 @@ arguments:
   grep:
     default:
       -
-    description: "regex — показывать только записи, чья итоговая строка вывода (hex ответов, отобранных --show, вместе с временем в мс) совпадает с этим паттерном. Пример: --grep '540a' найдёт ответ с байтами 0x54 0x0a; --grep 'RST' — где сервер сбросил соединение; --grep '\\{[0-9]{4,}ms\\}' — аномально долгие ответы (4+ значных мс)"
+    description: "regex — показывать только записи, чья итоговая строка вывода совпадает с этим паттерном"
     replacer: '#grep#'
     metavar: REGEX
 
   vgrep:
     default:
       -
-    description: "regex — инвертированный поиск: показывать только записи, чья итоговая строка вывода НЕ совпадает с этим паттерном (те же маркеры обрыва — RST, REFUSED, TIMEOUT, BROKENPIPE, ERROR — тоже участвуют)"
+    description: "regex — инвертированный поиск: показывать только записи, чья итоговая строка вывода НЕ совпадает с этим паттерном"
     replacer: '#vgrep#'
     metavar: REGEX
 
@@ -100,6 +107,7 @@ mode:
     show: '{!r}'
     grep: '{!r}'
     vgrep: '{!r}'
+    encoding: '{!r}'
   join:
     payloads: ', '
     show: ', '
@@ -131,6 +139,7 @@ script: |-
   SHOW = sorted(set(int(x) for x in SHOW_LIST)) if SHOW_LIST else None
 
   HEX_MODE = #hex#
+  ENCODING = #encoding#
 
   GREP_LIST = [#grep#]
   VGREP_LIST = [#vgrep#]
@@ -170,7 +179,7 @@ script: |-
       return "ERROR"
 
   def build_inject_value(original_hex: str, inject_text: str) -> str:
-      inject_hex = inject_text if HEX_MODE else inject_text.encode().hex()
+      inject_hex = inject_text if HEX_MODE else inject_text.encode(ENCODING).hex()
       if not FILL:
           return inject_hex
       target_len = len(original_hex)

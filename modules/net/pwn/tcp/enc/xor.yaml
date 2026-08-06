@@ -1,0 +1,145 @@
+description: |-
+  encode/decode работают строго по заданному --key (любой длины, повторяется).
+  
+  brute — ручной перебор СЛЕДУЮЩЕГО байта ключа: без --key перебирает первый байт (256 вариантов), с --key добавляет к нему ещё один перебираемый байт справа (ключ = --key + перебираемый байт).
+
+  Декодирование errors-safe для выбранной --encoding: невалидные байты нероняют скрипт и не прячут правильный ключ.
+
+author: vinzekatze, claude-sonnet-4-6
+tags:
+  - encoding
+  - tcp
+  - xor
+  - brute
+  - cipher
+
+arguments:
+  operation:
+    default:
+      -
+      - encode
+      - decode
+      - brute
+    description: "encode/decode — строго по --key. brute — перебор следующего байта ключа (первого, если --key не задан)"
+
+  string:
+    multiple: true
+    description: "для encode — текст (или hex при --hex); для decode/brute — всегда hex-строка. Может принимать файл со списком"
+    replacer: '#string#'
+    metavar: STRING
+
+  key:
+    default:
+      -
+    description: "XOR-ключ в hex, любой длины (повторяется по всей строке, напр. 55 или deadbeef)"
+    replacer: '#key#'
+    metavar: HEX
+    regex: '[0-9a-fA-F]*'
+
+  hex:
+    default:
+      - 'False'
+      - 'True'
+    description: "(только для encode) строка уже в hex-формате и не требует перевода из текста"
+
+  encoding:
+    default:
+      - utf-8
+      - cp1251
+      - koi8-r
+      - utf-16le
+      - latin-1
+    description: "текстовая кодировка для интерпретации декодированных байт"
+
+  grep:
+    default:
+      -
+    description: "(только для brute) regex — показывать только кандидатов, чей декодированный текст совпадает с этим паттерном"
+    replacer: '#grep#'
+    metavar: REGEX
+
+mode:
+  readfile:
+    - string
+  loop: string
+  format:
+    operation: '{!r}'
+    string: '{!r}'
+    key: '{!r}'
+    encoding: '{!r}'
+    grep: '{!r}'
+
+shell: python3
+script: |-
+  import re
+  import sys
+
+  OPERATION = #operation#
+  STRING = #string#
+  KEY_LIST = [#key#]
+  KEY = KEY_LIST[0] if KEY_LIST else ''
+  HEX_MODE = #hex#
+  ENCODING = #encoding#
+
+  GREP_LIST = [#grep#]
+  try:
+      GREP = re.compile(GREP_LIST[0]) if GREP_LIST else None
+  except re.error as e:
+      sys.exit(f"[!] Невалидный regex в --grep: {e}")
+
+  def xor_bytes(data: bytes, key: bytes) -> bytes:
+      return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+  def parse_key(raw: str) -> bytes:
+      if not re.fullmatch(r'[0-9a-fA-F]+', raw) or len(raw) % 2 != 0:
+          sys.exit(f"[!] --key должен быть валидным hex чётной длины: {raw!r}")
+      return bytes.fromhex(raw)
+
+  # errors='replace' — намеренно: часть байт может оказаться нечитаемой
+  # (бинарные поля) даже при правильном ключе/кодировке, и это не должно
+  # ронять скрипт или прятать верного кандидата при brute
+  def render(data: bytes) -> str:
+      text = data.decode(ENCODING, errors='replace')
+      return "".join(c if c.isprintable() else "." for c in text)
+
+  if OPERATION == "encode":
+      if not KEY:
+          sys.exit("[!] Для encode обязателен --key (hex)")
+      key_bytes = parse_key(KEY)
+
+      if HEX_MODE:
+          try:
+              data = bytes.fromhex(STRING.strip())
+          except ValueError as e:
+              sys.exit(f"[!] Невалидный hex во входной строке: {e}")
+      else:
+          data = STRING.encode(ENCODING)
+
+      print(xor_bytes(data, key_bytes).hex())
+
+  elif OPERATION == "decode":
+      if not KEY:
+          sys.exit("[!] Для decode обязателен --key (hex); для перебора без известного ключа используйте operation=brute")
+      key_bytes = parse_key(KEY)
+
+      try:
+          data = bytes.fromhex(STRING.strip())
+      except ValueError as e:
+          sys.exit(f"[!] Невалидный hex: {e}")
+
+      print(render(xor_bytes(data, key_bytes)))
+
+  else:
+      try:
+          data = bytes.fromhex(STRING.strip())
+      except ValueError as e:
+          sys.exit(f"[!] Невалидный hex: {e}")
+
+      known_key = parse_key(KEY) if KEY else b''
+
+      for c in range(256):
+          candidate_key = known_key + bytes([c])
+          rendered = render(xor_bytes(data, candidate_key))
+          if GREP is not None and not GREP.search(rendered):
+              continue
+          print(f"{candidate_key.hex()}  {rendered}")
