@@ -10,6 +10,7 @@ jq
 libapache2-mod-php
 libimage-exiftool-perl
 libxml2-utils
+libengine-gost-openssl
 makepasswd
 metasploit-framework
 nmap
