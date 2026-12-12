@@ -1,0 +1,77 @@
+description: |-
+  Мутатор структуры запроса. Из сырого HTTP-запроса (как из Burp) перебирает, ЧТО ещё
+  эндпоинт готов принять — скрытые способы взаимодействия, а не известные уязвимости:
+    - content-type (form/json/xml/yaml/multipart) с ВЕРНОЙ вложенной перекодировкой (JSON<->XML)
+    - методы, placement (тело/query), method-override (заголовок и _method)
+    - структурный коэрсинг (скаляр<->массив/объект, HPP, param[])
+    - CT header-switch / charset / sniffing, JSON parser-дифф, XML-структурные пробы
+    - mass-assignment проба (привилегированные ключи)
+    - upload-режим для multipart-файла (расширение/CT части/контент/filename-трюки)
+  Движок код-агностичный: группировка ответов по классу (cls=base как baseline, bN=иной отклик)
+  + canary-рефлексия. Работает даже если сервер всегда отдаёт 200.
+  Сохраняет ВСЕ оригинальные заголовки/куки/токены запроса (кроме тех, что сами мутируются).
+
+  Вход — файл с сырым запросом (сохрани из Burp "Copy to file"). Примеры:
+    bshm use web/pwn/reqmut req.txt
+    bshm use web/pwn/reqmut req.txt --http
+    bshm use web/pwn/reqmut req.txt --proxy http://127.0.0.1:8080     # гнать через Burp (смотреть каждый ответ)
+    bshm use web/pwn/reqmut req.txt --unique                          # stateful create / mass-assignment
+
+author: vinzekatze, claude-opus-4-8
+tags:
+  - web
+  - api
+  - mutation
+  - structure
+  - mass-assignment
+  - fuzzing
+
+install: |-
+  pip3 install requests PySocks
+  # если pip не ставит без venv:
+  # pip3 install --break-system-packages requests PySocks
+
+arguments:
+  req:
+    description: файл с сырым HTTP-запросом (как из Burp)
+    metavar: FILE
+  http:
+    default:
+      - ''
+      - '--http'
+    description: схема http (по умолчанию https)
+  unique:
+    default:
+      - ''
+      - '--unique'
+    description: уникальные значения на каждый запрос (для stateful create / mass-assignment)
+  proxy:
+    default:
+      -
+    metavar: URL
+    description: "проксировать через Burp/SOCKS: http://127.0.0.1:8080 | socks5://127.0.0.1:1080"
+  log:
+    default:
+      -
+    metavar: FILE
+    description: писать полные req/resp в файл (append); id проверки — слева в CLI
+  timeout:
+    default: 10
+    metavar: SEC
+    regex: '[1-9][0-9]*'
+    description: таймаут запроса, сек
+
+mode:
+  format:
+    req: '{!r}'
+    proxy: '--proxy {!r}'
+    log: '--log {!r}'
+    timeout: '--timeout {}'
+
+file_1:
+  path: scripts/reqmutator.py
+  replacer: '#script#'
+
+shell: bash
+script: >-
+  python3 '#script#' #req# #http# #unique# #proxy# #log# #timeout#

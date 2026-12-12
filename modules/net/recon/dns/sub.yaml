@@ -33,6 +33,12 @@ file_1:
     #top1million#
   description: subdomains-top1million-110000.txt
 
+file_2:
+  path: wordlists/dns/perm-modern.txt
+  replacer: >-
+    #perm_wordlist#
+  description: современный словарь перестановок (AI/ML + env/region) для gotator -perm
+
 item_1:
   description: Пассивный сбор
   script: |-
@@ -81,17 +87,21 @@ item_2:
     
     echo 'modules load recon/domains-hosts/mx_spf_ip' >> "$reconcmdfile"
     echo 'run' >> "$reconcmdfile"
-    echo 'modules load recon/domains-hosts/brute_hosts' >> "$reconcmdfile"
-    echo 'run' >> "$reconcmdfile"
     echo 'modules load recon/domains-hosts/certificate_transparency' >> "$reconcmdfile"
     echo 'run' >> "$reconcmdfile"
     echo 'modules load recon/domains-hosts/hackertarget' >> "$reconcmdfile"
     echo 'run' >> "$reconcmdfile"
+    echo 'modules load recon/domains-hosts/ssl_san' >> "$reconcmdfile"
+    echo 'run' >> "$reconcmdfile"
+    echo 'modules load recon/domains-hosts/netcraft' >> "$reconcmdfile"
+    echo 'run' >> "$reconcmdfile"
+    echo 'modules load recon/domains-hosts/bing_domain_web' >> "$reconcmdfile"
+    echo 'run' >> "$reconcmdfile"
+    echo 'modules load recon/domains-hosts/threatminer' >> "$reconcmdfile"
+    echo 'run' >> "$reconcmdfile"
     echo 'modules load recon/hosts-hosts/resolve' >> "$reconcmdfile"
     echo 'run' >> "$reconcmdfile"
     echo 'modules load recon/hosts-hosts/reverse_resolve' >> "$reconcmdfile"
-    echo 'run' >> "$reconcmdfile"
-    echo 'modules load recon/domains-hosts/certificate_transparency' >> "$reconcmdfile"
     echo 'run' >> "$reconcmdfile"
     echo 'modules load reporting/list' >> "$reconcmdfile"
     echo 'options set TABLE hosts' >> "$reconcmdfile"
@@ -140,7 +150,14 @@ item_4:
     for targ in #domain#; do echo $targ >> ./temp.targets.txt; done
 
     echo -e "\e[1;94m[gotator launched]\e[0m"
+    # 1) числовые/мутационные перестановки (как раньше)
     docker run --rm -v $(pwd):'/temp' gotator -adv -numbers 10 -md -silent -depth 1 -sub /temp/temp.subdomains.txt | grep -oP '^(.+?)(?=\.[^.]+\.[^.]+$)' | sort -u > ./temp.wordlist.txt
+    # 2) современные перестановки: словарь терминов (AI/ML + env/region) комбинируется
+    #    с найденными хостами — напр. api-staging, grafana-prod, <хост>-uat, <хост>-eu.
+    #    Словарь вынесен в библиотечный файл wordlists/dns/perm-modern.txt (правится отдельно)
+    cp '#perm_wordlist#' ./temp.perms.txt
+    docker run --rm -v $(pwd):'/temp' gotator -md -silent -depth 1 -sub /temp/temp.subdomains.txt -perm /temp/temp.perms.txt | grep -oP '^(.+?)(?=\.[^.]+\.[^.]+$)' | sort -u >> ./temp.wordlist.txt
+    sort -u ./temp.wordlist.txt -o ./temp.wordlist.txt
     echo "$(cat ./temp.wordlist.txt | wc -l) permutations generated"
 
     echo -e "\e[1;94m[gobuster launched]\e[0m"
@@ -154,3 +171,80 @@ item_4:
     echo -e "\e[1;92m[permutations bruteforce completed]\e[0m"
     echo "$(cat ./temp.uniq-result.txt | wc -l) new unique subdomains discovered"
     rm ./temp.*
+
+item_5:
+  description: "Обогащение по собранному: SAN/CN из сертификата каждого найденного хоста (recon-ng ssltools). Запускать ПОСЛЕ items 1-4 (работает по #output#)"
+  script: |-
+    outfile="$(realpath #output#)" || exit
+    touch "$outfile" || exit
+    dirpath="$(dirname $outfile)" || exit
+    reconcmdfile="$dirpath/temp.recon_ng_cmd_enrich.txt"
+    reconoutfile="$dirpath/temp.recon_ng_out_enrich.txt"
+    hostsfile="$dirpath/temp.enrich_hosts.txt"
+
+    echo -n > ./temp.targets.txt
+    for targ in #domain#; do echo $targ >> ./temp.targets.txt; done
+
+    # весь уже собранный список субдоменов — вход для пивота по сертификатам
+    sort -u "$outfile" | grep -v -e '^*' -e '^\.' > "$hostsfile"
+    if [ ! -s "$hostsfile" ]; then
+      echo -e "\e[1;91m[в #output# пусто — сначала запусти items 1-4]\e[0m"
+      rm -f ./temp.* "$hostsfile"; exit
+    fi
+
+    echo 'workspaces remove BASHMATOR_SUBDOMAINS_ENRICH' > "$reconcmdfile"
+    echo 'workspaces create BASHMATOR_SUBDOMAINS_ENRICH' >> "$reconcmdfile"
+    # сеем целевые домены — нужно для restrict (ssltools кладёт только хосты в scope)
+    for targ in $(cat ./temp.targets.txt); do
+      echo 'db insert domains' >> "$reconcmdfile"
+      echo $targ >> "$reconcmdfile"
+      echo 'main' >> "$reconcmdfile"
+    done
+
+    # ssltools: SOURCE переопределён файлом всех собранных хостов (а не db-запросом по ip)
+    echo 'modules load recon/hosts-hosts/ssltools' >> "$reconcmdfile"
+    echo "options set SOURCE $hostsfile" >> "$reconcmdfile"
+    echo 'run' >> "$reconcmdfile"
+    echo 'modules load reporting/list' >> "$reconcmdfile"
+    echo 'options set TABLE hosts' >> "$reconcmdfile"
+    echo 'options set COLUMN host' >> "$reconcmdfile"
+    echo "options set FILENAME $reconoutfile" >> "$reconcmdfile"
+    echo 'run' >> "$reconcmdfile"
+    echo 'back' >> "$reconcmdfile"
+    echo 'workspaces remove BASHMATOR_SUBDOMAINS_ENRICH' >> "$reconcmdfile"
+    echo 'exit' >> "$reconcmdfile"
+
+    echo -e "\e[1;94m[recon-ng ssltools launched over $(wc -l < "$hostsfile") hosts]\e[0m"
+    recon-ng -r "$reconcmdfile"
+
+    sort -u "$reconoutfile" | grep -v -e '^*' -e '^\.' | grep -f ./temp.targets.txt > ./temp.result.txt
+    grep -vsxf #output# ./temp.result.txt > temp.uniq-result.txt
+    sort -u #output# temp.uniq-result.txt -o #output#
+    echo -e "\e[1;92m[enrichment completed]\e[0m"
+    echo "$(cat ./temp.uniq-result.txt | wc -l) new unique subdomains discovered"
+    rm -f ./temp.* "$hostsfile"
+
+item_6:
+  description: "Обогащение по собранному: SAN/CN напрямую с :443 каждого хоста (tlsx, без третьей стороны — ловит сертификаты, которых нет в CT). Запускать ПОСЛЕ items 1-4 (работает по #output#)"
+  script: |-
+    touch #output#
+    echo -n > ./temp.targets.txt
+    for targ in #domain#; do echo $targ >> ./temp.targets.txt; done
+
+    sort -u #output# | grep -v -e '^*' -e '^\.' > ./temp.enrich_hosts.txt
+    if [ ! -s ./temp.enrich_hosts.txt ]; then
+      echo -e "\e[1;91m[в #output# пусто — сначала запусти items 1-4]\e[0m"
+      rm -f ./temp.*; exit
+    fi
+
+    echo -e "\e[1;94m[tlsx launched over $(wc -l < ./temp.enrich_hosts.txt) hosts]\e[0m"
+    docker run --rm -v $(pwd):'/temp' projectdiscovery/tlsx:latest \
+      -l /temp/temp.enrich_hosts.txt -san -cn -resp-only -silent -c 50 2>/dev/null \
+      | grep -Eo '[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}' | sort -u \
+      | grep -v -e '^*' -e '^\.' | grep -f ./temp.targets.txt > ./temp.result.txt
+
+    grep -vsxf #output# ./temp.result.txt > temp.uniq-result.txt
+    sort -u #output# temp.uniq-result.txt -o #output#
+    echo -e "\e[1;92m[tlsx enrichment completed]\e[0m"
+    echo "$(cat ./temp.uniq-result.txt | wc -l) new unique subdomains discovered"
+    rm -f ./temp.*

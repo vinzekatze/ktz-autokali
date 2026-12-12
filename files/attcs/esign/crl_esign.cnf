@@ -1,0 +1,8 @@
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+database = ./index.txt
+crlnumber = ./crlnumber
+default_md = md_gost12_256
+default_crl_days = 365

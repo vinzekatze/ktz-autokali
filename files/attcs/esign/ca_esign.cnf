@@ -1,0 +1,24 @@
+[ req ]
+default_bits       = 4096
+distinguished_name = req_distinguished_name
+x509_extensions    = v3_ca
+prompt             = no
+utf8               = yes
+string_mask        = utf8only
+
+[ req_distinguished_name ]
+C             = RU
+ST            = 66 Свердловская область
+L             = Екатеринбург
+streetAddress = улица Народной воли, строение 19А
+O             = АО "ПФ "СКБ Контур"
+CN            = АО "ПФ "СКБ Контур"
+emailAddress  = ca@skbkontur.ru
+1.2.643.100.1 = 1026605606620
+1.2.643.100.4 = 6663003127
+
+[ v3_ca ]
+basicConstraints       = critical, CA:TRUE
+keyUsage               = critical, digitalSignature, cRLSign, keyCertSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always,issuer

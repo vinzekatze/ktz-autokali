@@ -1,0 +1,26 @@
+[ req ]
+default_bits       = 2048
+default_md         = sha256
+distinguished_name = req_distinguished_name
+x509_extensions    = v3_sign
+prompt             = no
+utf8               = yes
+
+[ req_distinguished_name ]
+C  = RU
+ST = Санкт-Петербург
+L  = Санкт-Петербург
+O  = ООО Тестовая Компания
+OU = Отдел ИТ
+CN = Иванов Иван Иванович
+emailAddress = ivanov@example.ru
+
+[ v3_sign ]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, nonRepudiation
+extendedKeyUsage = emailProtection, clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+
+crlDistributionPoints = URI:__LISTNER__/crl.crl
+authorityInfoAccess = OCSP;URI:__LISTNER__/ocsp, caIssuers;URI:__LISTNER__/ca.crt

@@ -33,7 +33,7 @@ script: >-
       projname="$(jq '.['$i'].name' $pjpath | tr -d '"')";
       echo -e "\e[1;91mProject:\e[0m $projname";
       echo -e "\e[1;92mDep-Scan scanning...\e[0m"
-      docker run --rm -v "$(pwd)":"/app" ghcr.io/owasp-dep-scan/dep-scan depscan --no-banner --src "/app/$projpath" --reports-dir "/app/$outdir/${projname}_depscan";
+      docker run --rm -v "$(pwd)":"/app" ghcr.io/owasp-dep-scan/dep-scan depscan --no-banner --vdb-scope app --src "/app/$projpath" --reports-dir "/app/$outdir/${projname}_depscan";
       echo;
       echo;
   done;

@@ -1,0 +1,61 @@
+description: |-
+  Генерирует файлы УЦ и ЭЦП, подписанное сертификатом УЦ. После генерации:
+    - ca.crt и crl.crl разместить на сервере. 
+    - cert.cer использовать в качестве ЭЦП
+    - user_gost.pfx добавить в крипто про (ca.crt тоже, по идеи)
+  
+  Все файлы будут сгенерированы в текущей директории
+
+tags:
+  - gost
+  - digital signature
+  - certificate
+
+arguments:
+  server:
+    description: URL прослуживающего сервера без слеша в конце (например, http://exapmle.com:9090). Используется только в item 1
+    replacer: __URL__
+
+file_1:
+  path: attcs/esign/ca_esign.cnf
+  replacer: '#ca_esign#'
+  description: файл конфигурации УЦ
+
+file_2:
+  path: attcs/esign/gen_esign.cnf
+  replacer: '#gen_esign#'
+  description: файл конфигурации ЭЦП
+
+file_3:
+  path: attcs/esign/crl_esign.cnf
+  replacer: '#crl_esign#'
+  description: файл конфигурации базового crl
+
+shell: bash
+item_1:
+  description: копирует в текущую директорию шаблоны файлов конфигурации для генерации УЦ и ЭЦП
+  script: |-
+    cp #ca_esign# ca.cnf
+    cp #crl_esign# crl.cnf
+    sed 's#__LISTNER__#__URL__#g' #gen_esign# > gen.cnf
+
+item_2:
+  description: генерирует файлы УЦ
+  script: |-
+    openssl genpkey -engine gost -algorithm gost2012_256 -pkeyopt paramset:A -out ca.key
+    openssl req -engine gost -x509 -new -key ca.key -md_gost12_256 -days 3650 -out ca.crt -config ca.cnf
+    touch index.txt
+    echo 1000 > crlnumber
+    openssl ca -engine gost -config crl.cnf -gencrl -keyfile ca.key -cert ca.crt -out crl.crl
+
+item_3:
+  description: генерирует файлы ЭЦП
+  script: |-
+    openssl genpkey -engine gost -algorithm gost2012_256 -pkeyopt paramset:A -out user.key
+    openssl req -engine gost -new -key user.key -md_gost12_256 -config gen.cnf -out user.csr
+    openssl x509 -engine gost -req -in user.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out cert.cer -days 365 -md_gost12_256 -extfile gen.cnf -extensions v3_tls_sign
+
+item_4:
+  description: генерирует контейнер с сертификатом для КриптоПро (пароль 1234567890)
+  script: |-
+    openssl pkcs12 -engine gost -export -out user_gost.pfx -inkey user.key -in cert.cer -certfile ca.crt -keypbe gost89 -certpbe gost89 -macalg md_gost12_256 -passout pass:1234567890

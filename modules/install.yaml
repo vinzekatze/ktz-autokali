@@ -56,11 +56,11 @@ item_1:
 item_2:
   description: установка docker
   script: >-
-    if sudo su - $USER -c 'docker run hello-world';
+    if sudo su - $USER -c 'docker run --rm hello-world';
     then echo -e "\e[1;94m+++ DOCKER ALREADY INSTALLED\e[0m";
     else
     sudo apt install -y docker.io && (sudo systemctl enable docker --now && (docker --version && sudo usermod -aG docker $USER));
-    sudo su - $USER -c 'docker run hello-world' && 
+    sudo su - $USER -c 'docker run --rm hello-world' && 
     echo -e "\e[1;92m+++ DOCKER SUCCESSFULLY INSTALLED\e[0m" ||
     echo -e "\e[1;91m+++ DOCKER INSTALLATION ERROR\e[0m";
     fi
@@ -68,7 +68,7 @@ item_2:
 item_3:
   description: загрузка docker-образов
   script: >-
-    if sudo su - $USER -c 'docker run hello-world'; then
+    if sudo su - $USER -c 'docker run --rm hello-world'; then
     for image in $(cat "#docker_installs#");
     do sudo su - $USER -c "docker image inspect $image &> /dev/null && docker image rm $image";
     sudo su - $USER -c "docker pull $image" &&
@@ -191,6 +191,15 @@ item_8:
     git clone $gitrepo || { echo 'Pulling existing repo...'; cd ./$image; git pull; cd ..; }
     cd ./$image; curdir=$(pwd)
     git config --global --add safe.directory $(pwd)
+
+    cd #basic_path#
+    cd ./thirdparty
+    gitrepo='https://github.com/projectdiscovery/nuclei-templates'
+    image=$(basename $gitrepo)
+    git clone --depth 1 $gitrepo || { echo 'Pulling existing repo...'; cd ./$image; git pull; cd ..; }
+    cd ./$image; curdir=$(pwd)
+    git config --global --add safe.directory $(pwd)
+    echo -e "\e[1;92m+++ [SCRIPT] nuclei-templates ready: $(pwd)\e[0m"
 item_9:
   description: автонастройка bashmator
   script: |-

@@ -5,6 +5,8 @@ ghcr.io/oj/gobuster:latest
 owasp/dependency-check:latest
 projectdiscovery/httpx:latest
 projectdiscovery/katana:latest
+projectdiscovery/nuclei:latest
+projectdiscovery/tlsx:latest
 sonarsource/sonar-scanner-cli:latest
 simplysecurity/simplyemail:latest
 ttervoort/zerologon-tester:latest

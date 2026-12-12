@@ -10,7 +10,7 @@ description: |-
 
   Запускать в подготовленной директории. Результаты сохраняются в папку <hostname>.http(s)/
 
-author: vinzekatze, claude-sonnet-4-6
+author: vinzekatze, claude-sonnet-4-6, claude-opus-4-8
 tags:
   - javascript
   - js
@@ -20,9 +20,10 @@ tags:
 
 arguments:
   url:
-    description: "URL цели с протоколом и без слеша в конце (пример: https://example.com)"
+    description: "URL целей с протоколом и без слеша в конце (пример: https://example.com). Может принимать файлы"
     replacer: '#url#'
     regex: ^http[s]?:\/\/.*[^\/]$
+    multiple: true
   t:
     default: 10
     metavar: INT
@@ -40,6 +41,11 @@ arguments:
     description: User-Agent
     replacer: '#useragent#'
     metavar: STRING
+  x:
+    default: 'NONE'
+    metavar: PROXY
+    description: "Прокси для всех запросов. Со схемой (socks5://user:pass@host:port, http://host:8080) или без (тогда http://). NONE — без прокси. Через него идёт и DNS-резолвинг цели (нужно, если цель за VPN). socks5:// — remote DNS"
+    replacer: '#proxy#'
 
 file_1:
   path: scripts/js_regex_scan.py
@@ -58,6 +64,9 @@ file_3:
 
 
 mode:
+  loop: url
+  readfile:
+    - url
   format:
     url: '{0!r}'
     u: '{0!r}'
@@ -68,6 +77,28 @@ script: |-
   threads=#threads#
   depth=#depth#
   ua=#useragent#
+  proxy=#proxy#
+  [[ "$proxy" == "NONE" ]] && proxy=""
+
+  # Настройка прокси (через него идут и DNS-резолвинг цели, и весь трафик)
+  curl_proxy=""
+  kat_proxy=""
+  kat_net=""
+  if [[ -n "$proxy" ]]; then
+    # схема опциональна: без неё — http://
+    [[ "$proxy" == *"://"* ]] || proxy="http://$proxy"
+    curl_proxy="--proxy $proxy"
+    # katana в docker: разложить прокси и подставить IP хоста (контейнер не видит /etc/hosts хоста),
+    # сам контейнер поднять в --network host, чтобы прокси на хосте был достижим как из curl
+    scheme="${proxy%%://*}"; rest="${proxy#*://}"
+    creds=""; hostport="$rest"
+    case "$rest" in *"@"*) creds="${rest%@*}@"; hostport="${rest##*@}";; esac
+    phost="${hostport%%:*}"; pport="${hostport##*:}"
+    pip="$(getent hosts "$phost" | awk '{print $1; exit}')"; pip="${pip:-$phost}"
+    kat_proxy="-proxy ${scheme}://${creds}${pip}:${pport}"
+    kat_net="--network host"
+    echo -e "\e[1;94m[proxy]\e[0m curl→$proxy  katana→${scheme}://${creds}${pip}:${pport} (host-net)"
+  fi
 
   # Подготовка директорий
   dirname="$(echo $url | grep -soP '((?<=^http:\/\/)|(?<=^https:\/\/))(.)(.*?)(?=([\?&#]|$|\/$))' | sed -e 's/[^A-Za-z0-9._-]/_/g').$(echo $url | cut -d ':' -f 1)"
@@ -78,14 +109,14 @@ script: |-
 
   # Сбор метаданных (для контекста при ручном анализе)
   echo -e "\e[1;92mCollecting metadata...\e[0m"
-  curl -sk -A "$ua" "$url/robots.txt" -o "./$dirname/robots.txt" 2>/dev/null && echo "  robots.txt"
-  curl -sk -A "$ua" "$url/sitemap.xml" -o "./$dirname/sitemap.xml" 2>/dev/null && echo "  sitemap.xml"
-  curl -skI -A "$ua" "$url" > "./$dirname/headers.txt" 2>/dev/null && echo "  headers.txt"
+  curl -sk $curl_proxy -A "$ua" "$url/robots.txt" -o "./$dirname/robots.txt" 2>/dev/null && echo "  robots.txt"
+  curl -sk $curl_proxy -A "$ua" "$url/sitemap.xml" -o "./$dirname/sitemap.xml" 2>/dev/null && echo "  sitemap.xml"
+  curl -skI $curl_proxy -A "$ua" "$url" > "./$dirname/headers.txt" 2>/dev/null && echo "  headers.txt"
   echo
 
   # Краулинг (katana) — поиск всех JS-ссылок
   echo -e "\e[1;92mCrawling for JS files (katana)...\e[0m"
-  docker run --rm projectdiscovery/katana:latest \
+  docker run --rm $kat_net projectdiscovery/katana:latest \
     -silent \
     -u "$url" \
     -depth "$depth" \
@@ -93,29 +124,39 @@ script: |-
     -parallelism "$threads" \
     -js-crawl \
     -jsluice \
+    $kat_proxy \
     2>/dev/null | tee "./$dirname/katana_out.txt" | grep -E '\.js(\?[^"]*)?$' | sort -u > "./$dirname/js_urls.txt"
 
+  # Подстраховка для SPA: katana в standard-режиме часто не достаёт <script type="module">
+  # и <link rel="modulepreload"> (так грузятся Vite/Rollup-бандлы). Парсим корневой HTML и вливаем.
+  curl -sk $curl_proxy -A "$ua" "$url/" -o "./$dirname/index.html" 2>/dev/null
+  grep -oiE '(src|href)="[^"]+\.js(\?[^"]*)?"' "./$dirname/index.html" 2>/dev/null \
+    | sed -E 's/^(src|href)="//I; s/"$//' \
+    | while IFS= read -r p; do
+        case "$p" in http*) echo "$p";; //*) echo "https:$p";; /*) echo "${url}${p}";; *) echo "${url}/${p}";; esac
+      done >> "./$dirname/js_urls.txt"
+  sort -u "./$dirname/js_urls.txt" -o "./$dirname/js_urls.txt"
+
   jscount=$(wc -l < "./$dirname/js_urls.txt")
-  echo "$jscount JS URLs found"
+  echo "$jscount JS URLs found (katana + root HTML)"
   echo
 
-  # Скачивание JS-файлов в raw/
-  echo -e "\e[1;92mDownloading JS files...\e[0m"
-  dlcount=0
-  while IFS= read -r jsurl; do
-    fname="$(echo "$jsurl" | md5sum | cut -d' ' -f1)_$(basename "$jsurl" | sed 's/\?.*//;s/[^A-Za-z0-9._-]/_/g')"
+  # Скачивание JS-файлов в raw/ (параллельно, $threads потоков)
+  echo -e "\e[1;92mDownloading JS files (threads: $threads)...\e[0m"
+  xargs -r -P "$threads" -I{} bash -c '
+    jsurl="$1"; cp="$2"; ua="$3"; dir="$4"
+    fname="$(printf "%s" "$jsurl" | md5sum | cut -d" " -f1)_$(basename "$jsurl" | sed "s/\?.*//;s/[^A-Za-z0-9._-]/_/g")"
     [[ "$fname" != *.js ]] && fname="${fname}.js"
-    curl -m 180 -sk -A "$ua" "$jsurl" -o "./$dirname/raw/$fname" 2>/dev/null && ((dlcount++))
-  done < "./$dirname/js_urls.txt"
+    curl -m 180 -sk $cp -A "$ua" "$jsurl" -o "$dir/raw/$fname" 2>/dev/null
+  ' _ {} "$curl_proxy" "$ua" "./$dirname" < "./$dirname/js_urls.txt"
+  dlcount=$(ls -1 "./$dirname/raw/" 2>/dev/null | wc -l)
   echo "$dlcount files downloaded → $(realpath ./$dirname/raw/)"
   echo
 
-  # Деобфускация/форматирование (js-beautify)
-  echo -e "\e[1;92mBeautifying JS files...\e[0m"
-  for rawfile in "./$dirname/raw/"*.js; do
-    [[ -f "$rawfile" ]] || continue
-    js-beautify -o "./$dirname/js/$(basename "$rawfile")" "$rawfile" 2>/dev/null
-  done
+  # Деобфускация/форматирование (js-beautify, параллельно)
+  echo -e "\e[1;92mBeautifying JS files (threads: $threads)...\e[0m"
+  find "./$dirname/raw/" -maxdepth 1 -name '*.js' -type f -print0 2>/dev/null \
+    | xargs -0 -r -P "$threads" -I{} bash -c 'js-beautify -o "$1/js/$(basename "$2")" "$2" 2>/dev/null' _ "./$dirname" {}
   beautcount=$(ls "./$dirname/js/" 2>/dev/null | wc -l)
   echo "$beautcount files beautified → $(realpath ./$dirname/js/)"
   echo

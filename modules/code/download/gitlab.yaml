@@ -5,6 +5,24 @@ description: |-
   Для загрузки необходимо:
       - создать токен доступа в репозитории (Edit Profile -> Access Tokens)
       - добавить свой SSH-ключ (Edit Profile -> SSH Keys)
+  
+  Пример файла projects.json для ручной сборки:
+  [
+    {
+      "type": "project",
+      "url": "",
+      "root_path": "/project-one",
+      "local_path": "/home/user/workspace/project-one",
+      "name": "project-one"
+    },
+    {
+      "type": "project",
+      "url": "",
+      "root_path": "/group/project-two",
+      "local_path": "/home/user/workspace/group/project-two",
+      "name": "group_project-two"
+    }
+  ]
 
 author: vinzekatze
 tags:

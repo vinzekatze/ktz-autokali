@@ -1,10 +1,16 @@
 description: |-
-  Принимает на вход список доменов, ip-адресов и портов, ищет вебы и проводит начальное обнаружение директорий.
+  Принимает список доменов, ip-адресов и портов. Независимые items (--item):
+    1 — обнаружение живых вебов (httpx) → список URL в alive-web.txt
+    2 — directory fuzzing по найденным вебам (dirsearch, quickhits)
+    3 — быстрая широкая проверка на уязвимости (nuclei, локальные шаблоны из thirdparty)
+  Примеры: --item 1-3 ; только обнаружение --item 1 ; обнаружение+nuclei --item 1,3.
+  Items 2-3 работают по alive-web.txt из item 1.
 
 author: vinzekatze
 tags:
   - web port scan
   - initial checks
+  - nuclei
 
 arguments:
   targets:
@@ -22,7 +28,7 @@ arguments:
     regex: '[\d,]+'
     replacer: '#ports#'
     metavar: PORTS
-  t: 
+  t:
     description: количество потоков
     default: 10
     regex: '\d+'
@@ -30,29 +36,11 @@ arguments:
     metavar: THREADS
   timeout:
     default: 1800
-    description: >-
-      таймаут для остановки dirsearch
+    description: таймаут для остановки dirsearch (--max-time)
     metavar: SECONDS
     replacer: '#TIMEOUT#'
-    regex: >-
-      [1-9][0-9]*
-  whatweb:
-    default:
-      -
-      - |-
-        echo -e "\e[1;91m[$targ]\e[0m \e[1;92m[whatweb info]\e[0m"
-        whatweb -t $threads $targ
-        echo
-    description: включить сканирование с помощью whatweb
-  wafw00f:
-    default:
-      -
-      - |-
-        echo -e "\e[1;91m[$targ]\e[0m \e[1;92m[wafw00f info]\e[0m"
-        wafw00f --timeout=10 $targ | grep --color=never -e '\[.\]'
-        echo
-    description: включить сканирование с помощью wafw00f
-  
+    regex: '[1-9][0-9]*'
+
 mode:
   format:
     targets: '{!r}'
@@ -63,6 +51,11 @@ file_1:
   description: quickhits из SecLists
   replacer: '#quickhits#'
 
+file_2:
+  path: thirdparty/nuclei-templates
+  replacer: '#nuclei_tpl#'
+  description: локальные nuclei-шаблоны (клонируются install-модулем в thirdparty)
+
 shell: bash
 
 item_1:
@@ -71,13 +64,13 @@ item_1:
     echo -n > temp.targs.txt
     for targ in #target#; do cat $targ 2>/dev/null || echo $targ; done | sort -u > temp.targs.txt
     echo -e "\e[1;92m[web services discovery]\e[0m"
-    docker run -v $(pwd):'/temp' --rm projectdiscovery/httpx -l /temp/temp.targs.txt -fr -td -sc -silent -t #threads# -ports #ports# -o /temp/temp.webs.txt  
+    docker run -v $(pwd):'/temp' --rm projectdiscovery/httpx -l /temp/temp.targs.txt -fr -td -sc -silent -t #threads# -ports #ports# -o /temp/temp.webs.txt
     cat ./temp.webs.txt | cut -d" " -f1 > #web-ls#
     rm -f ./temp.targs.txt ./temp.webs.txt
     echo
 
 item_2:
-  description: Сканирование обнаруженных веб-сервисов по содержимому alive-webs
+  description: Directory fuzzing по обнаруженным веб-сервисам
   mode:
     readfile:
       - alive-webs
@@ -85,8 +78,16 @@ item_2:
   script: |-
     targ=#web-ls#
     threads=#threads#
-    #whatweb#                                                      
-    #wafw00f#
     echo -e "\e[1;91m[$targ]\e[0m \e[1;92m[directory fuzzing]\e[0m"
     docker run --rm -v "#quickhits#:/wrd/quickhints.txt" dirsearch --wordlists='/wrd/quickhints.txt' -t $threads --no-color --quiet-mode --timeout=10 --retries=3 --full-url --include-status 200-299 --async --url $targ --max-time #TIMEOUT# 2>/dev/null
+    echo
+
+item_3:
+  description: Быстрая широкая проверка на уязвимости (nuclei). Находки на экран, полный JSONL в ./nuclei-full.jsonl
+  script: |-
+    echo -e "\e[1;92m[nuclei]\e[0m"
+    # -duc: без github-апдейта шаблонов; -no-interactsh: не ждать OOB (режется на периметре);
+    # -mhe 10: быстро отваливаться от залипших хостов; находки пишутся потоково (экран + -je),
+    # поэтому при ручном обрыве собранное уже на диске
+    cat #web-ls# | docker run --rm -i -v $(pwd):'/temp' -v "#nuclei_tpl#":/templates projectdiscovery/nuclei -t /templates/ -duc -no-interactsh -mhe 10 -silent -je /temp/nuclei-full.jsonl 2>/dev/null
     echo
